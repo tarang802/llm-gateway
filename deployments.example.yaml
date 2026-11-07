@@ -1,0 +1,18 @@
+deployments:
+  - name: fast-a
+    adapter: openai
+    base_url: http://localhost:9001
+    model: gpt-small
+    upstream_model: gpt-small
+    weight: 3
+    price_in: 150
+    price_out: 600
+    max_context: 16000
+  - name: fast-b
+    adapter: openai
+    base_url: http://localhost:9002
+    model: gpt-small
+    weight: 1
+    price_in: 200
+    price_out: 800
+    max_context: 16000

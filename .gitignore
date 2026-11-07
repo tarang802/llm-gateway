@@ -1,0 +1,8 @@
+*.exe
+*.test
+*.out
+/bin
+coverage.*
+cover.out
+.superpowers/
+.env

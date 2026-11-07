@@ -1,0 +1,186 @@
+// Package config loads the deployment list and process settings.
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Deployment is one upstream model deployment the gateway can route to.
+type Deployment struct {
+	Name          string `yaml:"name"`
+	Adapter       string `yaml:"adapter"`
+	BaseURL       string `yaml:"base_url"`
+	Model         string `yaml:"model"`
+	UpstreamModel string `yaml:"upstream_model"`
+	Weight        int    `yaml:"weight"`
+	PriceIn       int64  `yaml:"price_in"`  // micro-USD per 1,000 input tokens
+	PriceOut      int64  `yaml:"price_out"` // micro-USD per 1,000 output tokens
+	MaxContext    int    `yaml:"max_context"`
+}
+
+type file struct {
+	Deployments []Deployment `yaml:"deployments"`
+}
+
+// Load reads and validates a deployments YAML file.
+func Load(path string) ([]Deployment, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read deployments: %w", err)
+	}
+	var f file
+	if err := yaml.Unmarshal(raw, &f); err != nil {
+		return nil, fmt.Errorf("parse deployments %s: %w", path, err)
+	}
+	seen := map[string]bool{}
+	for i := range f.Deployments {
+		d := &f.Deployments[i]
+		if d.Name == "" {
+			return nil, fmt.Errorf("deployment %d: name must not be empty", i)
+		}
+		if seen[d.Name] {
+			return nil, fmt.Errorf("deployment %q: duplicate name", d.Name)
+		}
+		seen[d.Name] = true
+		if d.Adapter != "openai" {
+			return nil, fmt.Errorf("deployment %q: adapter %q is not supported (only \"openai\")", d.Name, d.Adapter)
+		}
+		if d.Weight <= 0 {
+			return nil, fmt.Errorf("deployment %q: weight must be > 0", d.Name)
+		}
+		if d.PriceIn < 0 {
+			return nil, fmt.Errorf("deployment %q: price_in must be >= 0", d.Name)
+		}
+		if d.PriceOut < 0 {
+			return nil, fmt.Errorf("deployment %q: price_out must be >= 0", d.Name)
+		}
+		if d.MaxContext <= 0 {
+			return nil, fmt.Errorf("deployment %q: max_context must be > 0", d.Name)
+		}
+		if d.UpstreamModel == "" {
+			d.UpstreamModel = d.Model
+		}
+	}
+	return f.Deployments, nil
+}
+
+// Settings holds process-level configuration read from the environment.
+type Settings struct {
+	ListenAddr, RedisURL, DatabaseURL, AdminToken, DeploymentsPath string
+	Strategy                                                       string // "A" | "B" | "C" | "D"
+	HoldBackN, ChanSize, Instances                                 int
+	WriteTimeout, FirstByteTimeout, IdleTimeout, ReservationTTL    time.Duration
+	LimiterMode                                                    string // "fail_open" | "fail_closed" | "local_fraction"
+	Reservation                                                    bool
+	RetryRatio                                                     float64
+	RetryFloor                                                     int
+}
+
+// FromEnv builds Settings from environment variables, applying defaults.
+func FromEnv() (Settings, error) {
+	var err error
+	str := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return def
+	}
+	fail := func(k string, e error) {
+		if err == nil {
+			err = fmt.Errorf("%s: %w", k, e)
+		}
+	}
+	num := func(k string, def int) int {
+		v := os.Getenv(k)
+		if v == "" {
+			return def
+		}
+		n, e := strconv.Atoi(v)
+		if e != nil {
+			fail(k, e)
+			return def
+		}
+		return n
+	}
+	dur := func(k string, def time.Duration) time.Duration {
+		v := os.Getenv(k)
+		if v == "" {
+			return def
+		}
+		d, e := time.ParseDuration(v)
+		if e != nil {
+			fail(k, e)
+			return def
+		}
+		return d
+	}
+	flt := func(k string, def float64) float64 {
+		v := os.Getenv(k)
+		if v == "" {
+			return def
+		}
+		f, e := strconv.ParseFloat(v, 64)
+		if e != nil {
+			fail(k, e)
+			return def
+		}
+		return f
+	}
+	boolean := func(k string, def bool) bool {
+		v := os.Getenv(k)
+		if v == "" {
+			return def
+		}
+		b, e := strconv.ParseBool(v)
+		if e != nil {
+			fail(k, e)
+			return def
+		}
+		return b
+	}
+
+	s := Settings{
+		ListenAddr:       str("GATEWAY_LISTEN", ":8080"),
+		RedisURL:         str("REDIS_URL", "redis://localhost:6379"),
+		DatabaseURL:      str("DATABASE_URL", "postgres://gateway:gateway@localhost:5432/gateway?sslmode=disable"),
+		AdminToken:       str("ADMIN_TOKEN", ""),
+		DeploymentsPath:  str("DEPLOYMENTS", "deployments.yaml"),
+		Strategy:         str("FAILOVER_STRATEGY", "A"),
+		HoldBackN:        num("HOLD_BACK_N", 8),
+		ChanSize:         num("STREAM_CHAN_SIZE", 64),
+		Instances:        num("GATEWAY_INSTANCES", 1),
+		WriteTimeout:     dur("WRITE_TIMEOUT", 10*time.Second),
+		FirstByteTimeout: dur("FIRST_BYTE_TIMEOUT", 5*time.Second),
+		IdleTimeout:      dur("IDLE_TIMEOUT", 10*time.Second),
+		ReservationTTL:   dur("RESERVATION_TTL", 2*time.Minute),
+		LimiterMode:      str("LIMITER_MODE", "fail_closed"),
+		Reservation:      boolean("BUDGET_RESERVATION", true),
+		RetryRatio:       flt("RETRY_RATIO", 0.2),
+		RetryFloor:       num("RETRY_FLOOR", 3),
+	}
+	if err != nil {
+		return Settings{}, err
+	}
+	switch s.Strategy {
+	case "A", "B", "C", "D":
+	default:
+		return Settings{}, fmt.Errorf("FAILOVER_STRATEGY: %q must be one of A, B, C, D", s.Strategy)
+	}
+	switch s.LimiterMode {
+	case "fail_open", "fail_closed", "local_fraction":
+	default:
+		return Settings{}, fmt.Errorf("LIMITER_MODE: %q must be fail_open, fail_closed or local_fraction", s.LimiterMode)
+	}
+	if s.ChanSize <= 0 {
+		return Settings{}, fmt.Errorf("STREAM_CHAN_SIZE: must be > 0")
+	}
+	if s.Instances <= 0 {
+		return Settings{}, fmt.Errorf("GATEWAY_INSTANCES: must be > 0")
+	}
+	return s, nil
+}
