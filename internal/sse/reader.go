@@ -24,10 +24,14 @@ type Reader struct {
 	maxLine int
 }
 
+// readBuf is the initial read buffer. Lines longer than it are accumulated up
+// to maxLine, so an idle stream costs a few KB, not maxLine.
+const readBuf = 4096
+
 // NewReader returns a Reader that rejects lines longer than maxLine bytes
 // (excluding the line terminator).
 func NewReader(r io.Reader, maxLine int) *Reader {
-	return &Reader{br: bufio.NewReaderSize(r, maxLine+2), maxLine: maxLine}
+	return &Reader{br: bufio.NewReaderSize(r, readBuf), maxLine: maxLine}
 }
 
 // readLine returns the next line without its terminator. At EOF it returns
@@ -35,7 +39,15 @@ func NewReader(r io.Reader, maxLine int) *Reader {
 func (r *Reader) readLine() ([]byte, error) {
 	line, err := r.br.ReadSlice('\n')
 	if errors.Is(err, bufio.ErrBufferFull) {
-		return nil, ErrMalformed
+		acc := append([]byte(nil), line...)
+		for errors.Is(err, bufio.ErrBufferFull) {
+			if len(acc) > r.maxLine+1 {
+				return nil, ErrMalformed
+			}
+			line, err = r.br.ReadSlice('\n')
+			acc = append(acc, line...)
+		}
+		line = acc
 	}
 	line = bytes.TrimSuffix(line, []byte("\n"))
 	line = bytes.TrimSuffix(line, []byte("\r"))

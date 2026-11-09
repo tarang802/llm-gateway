@@ -136,3 +136,15 @@ func TestWriterMultiLineData(t *testing.T) {
 		t.Fatalf("body = %q", got)
 	}
 }
+
+func TestReaderLongLineBeyondInitialBuffer(t *testing.T) {
+	payload := strings.Repeat("x", 3*readBuf+17)
+	ev, err := next(t, "data: "+payload+"\n\n", 1<<20)
+	if err != nil || string(ev.Data) != payload {
+		t.Fatalf("err=%v len=%d", err, len(ev.Data))
+	}
+	_, err = next(t, "data: "+strings.Repeat("x", 3*readBuf)+"\n\n", 2*readBuf)
+	if !errors.Is(err, ErrMalformed) {
+		t.Fatalf("over-long line: err = %v", err)
+	}
+}

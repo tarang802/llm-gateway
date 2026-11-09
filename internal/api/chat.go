@@ -5,12 +5,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/sse"
+	"github.com/tarang802/llm-gateway/internal/stream"
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
 
@@ -57,9 +61,22 @@ func (s *sseSink) Send(c upstream.Chunk) error {
 		return err
 	}
 	if err := s.sw.WriteData(c.Data); err != nil {
-		return err
+		return slowOr(err)
 	}
-	return s.sw.Flush()
+	return slowOr(s.sw.Flush())
+}
+
+// slowOr wraps err with stream.ErrSlowClient when it is a write-deadline
+// expiry; other errors (the client hung up) pass through unchanged.
+func slowOr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ne net.Error
+	if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
+		return fmt.Errorf("%w: %w", stream.ErrSlowClient, err)
+	}
+	return err
 }
 
 func (s *sseSink) done() {
@@ -120,11 +137,27 @@ func (s *server) serveStream(w http.ResponseWriter, r *http.Request, req upstrea
 		sink.done()
 	case out.Flushed == 0 && !sink.started:
 		s.writeOutcomeError(w, out)
+	case errors.Is(out.Err, stream.ErrSlowClient):
+		abortConn(w)
 	default:
 		if _, typ, ok := upstreamError(out.ErrKind); ok {
 			sink.errorFrame(typ, out.Err.Error())
 		}
 	}
+}
+
+// abortConn drops a client that stopped reading. Closing normally would try to
+// deliver the unsent backlog first, which never finishes; a zero-linger close
+// resets the connection and frees its kernel buffers immediately.
+func abortConn(w http.ResponseWriter) {
+	conn, _, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		return // not hijackable; the server closes the connection itself
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0)
+	}
+	_ = conn.Close()
 }
 
 func (s *server) serveBuffered(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest) {

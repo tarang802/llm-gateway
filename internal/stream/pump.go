@@ -5,10 +5,15 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
+
+// ErrSlowClient marks a sink failure caused by the client not draining its
+// connection before the write deadline.
+var ErrSlowClient = errors.New("stream: client too slow")
 
 // Source produces chunks. Next returns io.EOF after the last chunk. Close
 // must make a blocked Next return promptly; it may be called from any

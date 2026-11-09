@@ -44,6 +44,10 @@ type Outcome struct {
 	Flushed     int            // chunks flushed to the sink
 	Err         error
 	ErrKind     upstream.Kind
+	// ClientGone is true when the last attempt ended because the client went
+	// away: a sink error (including a slow-client write timeout) or the
+	// request context being done, backoff included.
+	ClientGone bool
 }
 
 // Proxy serves chat requests.
@@ -114,6 +118,7 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 			t.Stop()
 			out.Err = ctx.Err()
 			out.ErrKind = upstream.KindCanceled
+			out.ClientGone = true
 			return out
 		case <-t.C:
 		}
@@ -131,7 +136,7 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 	defer func() { report(outcome, retryAfter) }()
 	out.Deployments = append(out.Deployments, d.Name)
 	out.Attempts++
-	out.Err, out.ErrKind = nil, upstream.KindNone
+	out.Err, out.ErrKind, out.ClientGone = nil, upstream.KindNone, false
 
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -141,6 +146,7 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 	if err != nil {
 		out.Err = err
 		out.ErrKind = kind(ctx, err)
+		out.ClientGone = ctx.Err() != nil
 		outcome, retryAfter = verdict(out.ErrKind, err)
 		return out.ErrKind != upstream.KindClient && out.ErrKind != upstream.KindCanceled
 	}
@@ -158,9 +164,11 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 		// The client is gone; any source error is just our Close.
 		out.Err = res.SinkErr
 		out.ErrKind = upstream.KindCanceled
+		out.ClientGone = true
 	case res.SrcErr != nil:
 		out.Err = res.SrcErr
 		out.ErrKind = kind(ctx, res.SrcErr)
+		out.ClientGone = ctx.Err() != nil
 	default:
 		outcome = breaker.Success
 		return false
