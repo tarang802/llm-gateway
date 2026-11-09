@@ -93,7 +93,17 @@ type Manager struct {
 // <= 0; Settle then subtracts the settled amount. In that mode Redis tracks
 // "budget − settled" and intentionally disagrees with ledger.Store.Remaining,
 // which also subtracts open reservations; concurrent requests can overspend.
+//
+// rdb must be built with Options.MaxRetries = -1 (no automatic retries):
+// refunds are INCRBY, which is not idempotent, so a client that re-sends a
+// command whose reply was lost could apply a refund twice and push Redis above
+// the ledger's truth, letting a tenant overspend. NewManager logs a warning
+// otherwise.
 func NewManager(store *ledger.Store, rdb *redis.Client, ttl time.Duration, reservationOn bool) *Manager {
+	if rdb.Options().MaxRetries > 0 { // go-redis normalizes -1 to 0 and unset to 3
+		slog.Warn("budget: redis client retries commands (MaxRetries > 0 after normalization); a retried refund can be applied twice and leave the counter above the ledger. Set MaxRetries = -1",
+			"max_retries", rdb.Options().MaxRetries)
+	}
 	return &Manager{store: store, rdb: rdb, ttl: ttl, reservationOn: reservationOn, log: slog.Default()}
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/limiter"
 	"github.com/tarang802/llm-gateway/internal/proxy"
+	"github.com/tarang802/llm-gateway/internal/reconciler"
 	"github.com/tarang802/llm-gateway/internal/retry"
 	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/upstream"
@@ -106,6 +107,14 @@ func run(log *slog.Logger) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	rctx, rcancel := context.WithCancel(ctx)
+	rdone := make(chan struct{})
+	go func() {
+		defer close(rdone)
+		reconciler.New(store, budgets, 30*time.Second, time.Now).Run(rctx)
+	}()
+	defer func() { rcancel(); <-rdone }()
 
 	errc := make(chan error, 1)
 	go func() {

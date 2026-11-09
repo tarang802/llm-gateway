@@ -105,6 +105,7 @@ func Redis(t *testing.T) *redis.Client {
 	if err != nil {
 		t.Fatalf("parse REDIS_URL: %v", err)
 	}
+	opt.MaxRetries = -1 // budget refunds are INCRBY: a retried command could apply twice
 	c := redis.NewClient(opt)
 	ctx := context.Background()
 	if err := c.FlushDB(ctx).Err(); err != nil {
@@ -115,6 +116,22 @@ func Redis(t *testing.T) *redis.Client {
 		_ = c.FlushDB(context.Background()).Err()
 		c.Close()
 	})
+	return c
+}
+
+// RedisVia returns a client for addr (for example the Toxiproxy listener) with
+// the DB and credentials of REDIS_URL and no command retries. It flushes
+// nothing.
+func RedisVia(t *testing.T, addr string) *redis.Client {
+	t.Helper()
+	opt, err := redis.ParseURL(env(t, "REDIS_URL"))
+	if err != nil {
+		t.Fatalf("parse REDIS_URL: %v", err)
+	}
+	opt.Addr = addr
+	opt.MaxRetries = -1
+	c := redis.NewClient(opt)
+	t.Cleanup(func() { c.Close() })
 	return c
 }
 
