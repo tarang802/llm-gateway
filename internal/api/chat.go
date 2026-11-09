@@ -1,0 +1,177 @@
+package api
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/tarang802/llm-gateway/internal/proxy"
+	"github.com/tarang802/llm-gateway/internal/sse"
+	"github.com/tarang802/llm-gateway/internal/upstream"
+)
+
+const maxBodyBytes = 1 << 20
+
+// sseSink writes each chunk as one flushed SSE data frame.
+type sseSink struct {
+	w            http.ResponseWriter
+	sw           *sse.Writer
+	writeTimeout time.Duration
+	started      bool
+}
+
+func newSSESink(w http.ResponseWriter, writeTimeout time.Duration) *sseSink {
+	return &sseSink{w: w, sw: sse.NewWriter(w), writeTimeout: writeTimeout}
+}
+
+func (s *sseSink) start() {
+	h := s.w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	s.w.WriteHeader(http.StatusOK)
+	s.started = true
+}
+
+func (s *sseSink) deadline() error {
+	if s.writeTimeout <= 0 {
+		return nil
+	}
+	err := s.sw.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil // e.g. httptest.ResponseRecorder
+	}
+	return err
+}
+
+func (s *sseSink) Send(c upstream.Chunk) error {
+	if !s.started {
+		s.start()
+	}
+	if err := s.deadline(); err != nil {
+		return err
+	}
+	if err := s.sw.WriteData(c.Data); err != nil {
+		return err
+	}
+	return s.sw.Flush()
+}
+
+func (s *sseSink) done() {
+	_ = s.deadline()
+	_ = s.sw.WriteDone()
+	_ = s.sw.Flush()
+}
+
+func (s *sseSink) errorFrame(typ, msg string) {
+	_ = s.deadline()
+	_ = s.sw.WriteEvent("error", errorJSON(typ, msg))
+	_ = s.sw.Flush()
+}
+
+// bufferSink collects a whole completion for a non-streaming request.
+type bufferSink struct {
+	text  []byte
+	usage *upstream.Usage
+}
+
+func (b *bufferSink) Send(c upstream.Chunk) error {
+	b.text = append(b.text, c.Text...)
+	if c.Usage != nil {
+		u := *c.Usage
+		b.usage = &u
+	}
+	return nil
+}
+
+func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var req upstream.ChatRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "request body must be valid chat completion JSON")
+		return
+	}
+	if req.Model == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "model is required")
+		return
+	}
+	if len(req.Messages) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "messages must not be empty")
+		return
+	}
+
+	if req.Stream {
+		s.serveStream(w, r, req)
+	} else {
+		s.serveBuffered(w, r, req)
+	}
+}
+
+func (s *server) serveStream(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest) {
+	sink := newSSESink(w, s.deps.WriteTimeout)
+	out := s.deps.Proxy.Serve(r.Context(), req, sink)
+	switch {
+	case out.Err == nil:
+		sink.done()
+	case out.Flushed == 0 && !sink.started:
+		s.writeOutcomeError(w, out)
+	default:
+		if _, typ, ok := upstreamError(out.ErrKind); ok {
+			sink.errorFrame(typ, out.Err.Error())
+		}
+	}
+}
+
+func (s *server) serveBuffered(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest) {
+	sink := &bufferSink{}
+	out := s.deps.Proxy.Serve(r.Context(), req, sink)
+	if out.Err != nil {
+		s.writeOutcomeError(w, out)
+		return
+	}
+	var u upstream.Usage
+	if sink.usage != nil {
+		u = *sink.usage
+	}
+	resp := map[string]any{
+		"id":      "chatcmpl-" + randomID(),
+		"object":  "chat.completion",
+		"created": time.Now().Unix(),
+		"model":   req.Model,
+		"choices": []map[string]any{{
+			"index":         0,
+			"message":       map[string]any{"role": "assistant", "content": string(sink.text)},
+			"finish_reason": "stop",
+		}},
+		"usage": map[string]any{
+			"prompt_tokens":     u.PromptTokens,
+			"completion_tokens": u.CompletionTokens,
+			"total_tokens":      u.PromptTokens + u.CompletionTokens,
+		},
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// writeOutcomeError reports a failure before anything reached the client.
+func (s *server) writeOutcomeError(w http.ResponseWriter, out proxy.Outcome) {
+	if errors.Is(out.Err, proxy.ErrUnknownModel) {
+		writeError(w, http.StatusBadRequest, "model_not_found", "no deployment serves the requested model")
+		return
+	}
+	status, typ, ok := upstreamError(out.ErrKind)
+	if !ok {
+		return // client is gone; nothing to write
+	}
+	writeError(w, status, typ, out.Err.Error())
+}
+
+func randomID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
