@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/proxy"
+	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/sse"
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
@@ -159,8 +160,12 @@ func (s *server) serveBuffered(w http.ResponseWriter, r *http.Request, req upstr
 
 // writeOutcomeError reports a failure before anything reached the client.
 func (s *server) writeOutcomeError(w http.ResponseWriter, out proxy.Outcome) {
-	if errors.Is(out.Err, proxy.ErrUnknownModel) {
+	if errors.Is(out.Err, router.ErrUnknownModel) {
 		writeError(w, http.StatusBadRequest, "model_not_found", "no deployment serves the requested model")
+		return
+	}
+	if errors.Is(out.Err, router.ErrNoHealthy) {
+		writeError(w, http.StatusServiceUnavailable, "no_healthy_deployment", "no healthy deployment available for the requested model")
 		return
 	}
 	status, typ, ok := upstreamError(out.ErrKind)

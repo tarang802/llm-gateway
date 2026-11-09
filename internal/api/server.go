@@ -6,11 +6,14 @@ import (
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/proxy"
+	"github.com/tarang802/llm-gateway/internal/router"
 )
 
 // Deps are the API's collaborators.
 type Deps struct {
 	Proxy        *proxy.Proxy
+	Router       *router.Router
+	AdminToken   string        // bearer token for /admin; empty disables it
 	WriteTimeout time.Duration // per-chunk client write deadline
 }
 
@@ -24,6 +27,7 @@ func NewServer(deps Deps) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /admin/deployments", s.handleAdminDeployments)
 	return mux
 }
 

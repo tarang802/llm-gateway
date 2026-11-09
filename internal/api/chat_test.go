@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,9 +13,11 @@ import (
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/api"
+	"github.com/tarang802/llm-gateway/internal/breaker"
 	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/fakeprovider"
 	"github.com/tarang802/llm-gateway/internal/proxy"
+	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/sse"
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
@@ -23,14 +26,24 @@ func newGatewayFor(t *testing.T, fp *fakeprovider.Provider) *httptest.Server {
 	t.Helper()
 	up := httptest.NewServer(fp)
 	t.Cleanup(up.Close)
+	return newRoutedGateway(t, []config.Deployment{{
+		Name: "fake", Adapter: "openai", BaseURL: up.URL, Model: "gpt-small",
+		UpstreamModel: "gpt-small", Weight: 1, MaxContext: 1000,
+	}}, "")
+}
+
+// newRoutedGateway serves the given deployments behind a weighted router.
+func newRoutedGateway(t *testing.T, ds []config.Deployment, adminToken string) *httptest.Server {
+	t.Helper()
+	rt := router.New(ds, func() *breaker.Breaker { return breaker.New(breaker.Config{}, time.Now) },
+		rand.New(rand.NewSource(1)), router.Weighted)
 	p := proxy.New(proxy.Deps{
 		Client: upstream.NewClient(&http.Client{}, 2*time.Second, 2*time.Second),
-		Deployments: []config.Deployment{{
-			Name: "fake", Adapter: "openai", BaseURL: up.URL, Model: "gpt-small",
-			UpstreamModel: "gpt-small", Weight: 1, MaxContext: 1000,
-		}},
+		Router: rt,
 	}, proxy.Options{ChanSize: 64})
-	gw := httptest.NewServer(api.NewServer(api.Deps{Proxy: p, WriteTimeout: 5 * time.Second}))
+	gw := httptest.NewServer(api.NewServer(api.Deps{
+		Proxy: p, Router: rt, AdminToken: adminToken, WriteTimeout: 5 * time.Second,
+	}))
 	t.Cleanup(gw.Close)
 	return gw
 }

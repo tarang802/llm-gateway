@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,8 +14,10 @@ import (
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/api"
+	"github.com/tarang802/llm-gateway/internal/breaker"
 	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/proxy"
+	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
 
@@ -39,8 +42,14 @@ func run(log *slog.Logger) error {
 	// No overall client timeout: streams are long-lived and bounded by the
 	// per-stream first-byte and idle timeouts instead.
 	client := upstream.NewClient(&http.Client{}, settings.FirstByteTimeout, settings.IdleTimeout)
-	p := proxy.New(proxy.Deps{Client: client, Deployments: deployments}, proxy.Options{ChanSize: settings.ChanSize})
-	handler := api.NewServer(api.Deps{Proxy: p, WriteTimeout: settings.WriteTimeout})
+	policy := router.Weighted
+	if settings.Routing == "ewma" {
+		policy = router.EWMA
+	}
+	rt := router.New(deployments, func() *breaker.Breaker { return breaker.New(breaker.Config{}, time.Now) },
+		rand.New(rand.NewSource(time.Now().UnixNano())), policy)
+	p := proxy.New(proxy.Deps{Client: client, Router: rt}, proxy.Options{ChanSize: settings.ChanSize})
+	handler := api.NewServer(api.Deps{Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
 
 	srv := &http.Server{
 		Addr:              settings.ListenAddr,

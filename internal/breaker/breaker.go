@@ -56,10 +56,10 @@ type Config struct {
 
 // Snapshot is a point-in-time view for metrics and admin endpoints.
 type Snapshot struct {
-	State        string
-	OpenUntil    time.Time
-	FailureRatio float64
-	Requests     int
+	State        string    `json:"state"`
+	OpenUntil    time.Time `json:"open_until"`
+	FailureRatio float64   `json:"failure_ratio"`
+	Requests     int       `json:"requests"`
 }
 
 type bucket struct {

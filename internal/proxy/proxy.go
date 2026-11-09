@@ -6,19 +6,18 @@ package proxy
 import (
 	"context"
 	"errors"
+	"time"
 
-	"github.com/tarang802/llm-gateway/internal/config"
+	"github.com/tarang802/llm-gateway/internal/breaker"
+	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/stream"
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
 
-// ErrUnknownModel means no configured deployment serves the requested model.
-var ErrUnknownModel = errors.New("proxy: unknown model")
-
 // Deps are the proxy's collaborators.
 type Deps struct {
-	Client      *upstream.Client
-	Deployments []config.Deployment
+	Client *upstream.Client
+	Router *router.Router
 }
 
 // Options tunes the proxy.
@@ -50,27 +49,34 @@ func New(deps Deps, opts Options) *Proxy {
 	return &Proxy{deps: deps, opts: opts}
 }
 
-// Serve runs req against the first deployment for its model and streams the
+// Serve runs req against a deployment picked by the router and streams the
 // result into sink. It returns once the stream has ended or failed; the
 // outcome says which. ctx is the client's request context.
 func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream.Sink) Outcome {
 	var out Outcome
-	d, ok := p.pick(req.Model)
-	if !ok {
-		out.Err = ErrUnknownModel
+	d, report, err := p.deps.Router.Pick(req.Model, nil)
+	if err != nil {
+		out.Err = err
 		return out
 	}
+	// Every admitted request must report exactly once on every path, or a
+	// half-open breaker wedges. Default to Ignore until an outcome is decided.
+	outcome, retryAfter := breaker.Ignore, time.Duration(0)
+	defer func() { report(outcome, retryAfter) }()
 	out.Deployments = append(out.Deployments, d.Name)
 
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	start := time.Now()
 	st, err := p.deps.Client.Stream(actx, d, req)
 	if err != nil {
 		out.Err = err
 		out.ErrKind = kind(ctx, err)
+		outcome, retryAfter = verdict(out.ErrKind, err)
 		return out
 	}
+	p.deps.Router.ObserveTTFT(d.Name, time.Since(start))
 	defer st.Close()
 
 	res := stream.Pump(actx, st, sink, stream.Options{ChanSize: p.opts.ChanSize})
@@ -87,17 +93,28 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 	case res.SrcErr != nil:
 		out.Err = res.SrcErr
 		out.ErrKind = kind(ctx, res.SrcErr)
+	default:
+		outcome = breaker.Success
+		return out
 	}
+	outcome, retryAfter = verdict(out.ErrKind, out.Err)
 	return out
 }
 
-func (p *Proxy) pick(model string) (config.Deployment, bool) {
-	for _, d := range p.deps.Deployments {
-		if d.Model == model {
-			return d, true
+// verdict maps a failure to what the breaker should hear about it.
+func verdict(k upstream.Kind, err error) (breaker.Outcome, time.Duration) {
+	switch k {
+	case upstream.KindRateLimited:
+		var se *upstream.StatusError
+		if errors.As(err, &se) {
+			return breaker.RateLimited, se.RetryAfter
 		}
+		return breaker.RateLimited, 0
+	case upstream.KindServer, upstream.KindTimeout, upstream.KindDropped, upstream.KindMalformed:
+		return breaker.Failure, 0
 	}
-	return config.Deployment{}, false
+	// Canceled, and a provider 4xx (the request's fault).
+	return breaker.Ignore, 0
 }
 
 func kind(parent context.Context, err error) upstream.Kind {

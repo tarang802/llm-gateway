@@ -66,7 +66,7 @@ func TestFromEnvDefaults(t *testing.T) {
 	for _, k := range []string{"GATEWAY_LISTEN", "REDIS_URL", "DATABASE_URL", "ADMIN_TOKEN", "DEPLOYMENTS",
 		"FAILOVER_STRATEGY", "HOLD_BACK_N", "STREAM_CHAN_SIZE", "GATEWAY_INSTANCES", "WRITE_TIMEOUT",
 		"FIRST_BYTE_TIMEOUT", "IDLE_TIMEOUT", "RESERVATION_TTL", "LIMITER_MODE", "BUDGET_RESERVATION",
-		"RETRY_RATIO", "RETRY_FLOOR"} {
+		"RETRY_RATIO", "RETRY_FLOOR", "ROUTING"} {
 		t.Setenv(k, "")
 		os.Unsetenv(k)
 	}
@@ -76,6 +76,9 @@ func TestFromEnvDefaults(t *testing.T) {
 	}
 	if s.ChanSize != 64 || s.WriteTimeout != 10*time.Second || s.Strategy != "A" || !s.Reservation {
 		t.Fatalf("unexpected defaults: %+v", s)
+	}
+	if s.Routing != "weighted" {
+		t.Fatalf("Routing default = %q, want weighted", s.Routing)
 	}
 	if s.HoldBackN != 8 || s.RetryRatio != 0.2 || s.RetryFloor != 3 {
 		t.Fatalf("unexpected defaults: %+v", s)
@@ -96,5 +99,17 @@ func TestFromEnvOverridesAndErrors(t *testing.T) {
 	t.Setenv("FAILOVER_STRATEGY", "Z")
 	if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "FAILOVER_STRATEGY") {
 		t.Fatalf("want FAILOVER_STRATEGY error, got %v", err)
+	}
+}
+
+func TestFromEnvRouting(t *testing.T) {
+	t.Setenv("ROUTING", "ewma")
+	s, err := FromEnv()
+	if err != nil || s.Routing != "ewma" {
+		t.Fatalf("Routing = %q, err %v", s.Routing, err)
+	}
+	t.Setenv("ROUTING", "random")
+	if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "ROUTING") {
+		t.Fatalf("want ROUTING error, got %v", err)
 	}
 }

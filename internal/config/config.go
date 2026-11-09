@@ -79,6 +79,7 @@ type Settings struct {
 	Reservation                                                    bool
 	RetryRatio                                                     float64
 	RetryFloor                                                     int
+	Routing                                                        string // "weighted" | "ewma"
 }
 
 // FromEnv builds Settings from environment variables, applying defaults.
@@ -162,6 +163,7 @@ func FromEnv() (Settings, error) {
 		Reservation:      boolean("BUDGET_RESERVATION", true),
 		RetryRatio:       flt("RETRY_RATIO", 0.2),
 		RetryFloor:       num("RETRY_FLOOR", 3),
+		Routing:          str("ROUTING", "weighted"),
 	}
 	if err != nil {
 		return Settings{}, err
@@ -175,6 +177,11 @@ func FromEnv() (Settings, error) {
 	case "fail_open", "fail_closed", "local_fraction":
 	default:
 		return Settings{}, fmt.Errorf("LIMITER_MODE: %q must be fail_open, fail_closed or local_fraction", s.LimiterMode)
+	}
+	switch s.Routing {
+	case "weighted", "ewma":
+	default:
+		return Settings{}, fmt.Errorf("ROUTING: %q must be weighted or ewma", s.Routing)
 	}
 	if s.ChanSize <= 0 {
 		return Settings{}, fmt.Errorf("STREAM_CHAN_SIZE: must be > 0")
