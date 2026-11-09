@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/ledger"
+	"github.com/tarang802/llm-gateway/internal/limiter"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/router"
 )
@@ -16,6 +17,10 @@ type Deps struct {
 	// Auth resolves the Authorization header of a chat request to a tenant.
 	Auth interface {
 		Tenant(ctx context.Context, authorizationHeader string) (ledger.Tenant, error)
+	}
+	// Limiter rate-limits each authenticated tenant; nil disables limiting.
+	Limiter interface {
+		Allow(ctx context.Context, tenant string, rpm, burst int) (limiter.Decision, error)
 	}
 	Proxy        *proxy.Proxy
 	Router       *router.Router

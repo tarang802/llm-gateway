@@ -148,7 +148,7 @@ func FromEnv() (Settings, error) {
 	s := Settings{
 		ListenAddr:       str("GATEWAY_LISTEN", ":8080"),
 		RedisURL:         str("REDIS_URL", "redis://localhost:6379"),
-		DatabaseURL:      str("DATABASE_URL", "postgres://gateway:gateway@localhost:5432/gateway?sslmode=disable"),
+		DatabaseURL:      str("DATABASE_URL", ""),
 		AdminToken:       str("ADMIN_TOKEN", ""),
 		DeploymentsPath:  str("DEPLOYMENTS", "deployments.yaml"),
 		Strategy:         str("FAILOVER_STRATEGY", "A"),

@@ -14,11 +14,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/tarang802/llm-gateway/internal/api"
 	"github.com/tarang802/llm-gateway/internal/auth"
 	"github.com/tarang802/llm-gateway/internal/breaker"
 	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/ledger"
+	"github.com/tarang802/llm-gateway/internal/limiter"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/retry"
 	"github.com/tarang802/llm-gateway/internal/router"
@@ -54,6 +56,18 @@ func run(log *slog.Logger) error {
 	if err := store.Migrate(context.Background()); err != nil {
 		return fmt.Errorf("migrate ledger: %w", err)
 	}
+	ropt, err := redis.ParseURL(settings.RedisURL)
+	if err != nil {
+		return fmt.Errorf("REDIS_URL: %w", err)
+	}
+	ropt.MaxRetries = -1 // fail fast: the limiter's mode decides what an outage means
+	rdb := redis.NewClient(ropt)
+	defer rdb.Close()
+	mode, err := limiter.ParseMode(settings.LimiterMode)
+	if err != nil {
+		return err
+	}
+	lim := limiter.New(rdb, mode, settings.Instances)
 	authn := auth.New(store, 30*time.Second, time.Now)
 
 	// No overall client timeout: streams are long-lived and bounded by the
@@ -70,7 +84,7 @@ func run(log *slog.Logger) error {
 		Router: rt,
 		Retry:  retry.NewBudget(settings.RetryRatio, settings.RetryFloor, 10*time.Second, time.Now),
 	}, proxy.Options{ChanSize: settings.ChanSize})
-	handler := api.NewServer(api.Deps{Auth: authn, Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
+	handler := api.NewServer(api.Deps{Auth: authn, Limiter: lim, Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
 
 	srv := &http.Server{
 		Addr:              settings.ListenAddr,

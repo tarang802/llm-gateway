@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/auth"
@@ -133,6 +135,26 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), tenantCtxKey{}, tenant))
+
+	if s.deps.Limiter != nil {
+		dec, err := s.deps.Limiter.Allow(r.Context(), tenant.ID, tenant.RPMLimit, tenant.RPMLimit)
+		switch {
+		case err != nil:
+			if r.Context().Err() != nil {
+				return // client went away; nothing to write
+			}
+			writeError(w, http.StatusServiceUnavailable, "limiter_unavailable", "rate limiter is unavailable")
+			return
+		case !dec.Allowed:
+			secs := int(math.Ceil(dec.RetryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
+			return
+		}
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req upstream.ChatRequest

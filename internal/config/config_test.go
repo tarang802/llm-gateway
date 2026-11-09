@@ -77,6 +77,9 @@ func TestFromEnvDefaults(t *testing.T) {
 	if s.ChanSize != 64 || s.WriteTimeout != 10*time.Second || s.Strategy != "A" || !s.Reservation {
 		t.Fatalf("unexpected defaults: %+v", s)
 	}
+	if s.DatabaseURL != "" {
+		t.Fatalf("DatabaseURL default = %q, want empty (required at startup)", s.DatabaseURL)
+	}
 	if s.Routing != "weighted" {
 		t.Fatalf("Routing default = %q, want weighted", s.Routing)
 	}

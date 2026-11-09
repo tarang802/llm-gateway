@@ -1,3 +1,5 @@
+//go:build integration
+
 // Package testenv provides the integration-test helpers: a fresh Postgres
 // schema, a flushed Redis DB and a Toxiproxy client. Each fails the test with
 // a message naming the missing environment variable.
