@@ -17,6 +17,7 @@ import (
 	"github.com/tarang802/llm-gateway/internal/breaker"
 	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/proxy"
+	"github.com/tarang802/llm-gateway/internal/retry"
 	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
@@ -48,7 +49,11 @@ func run(log *slog.Logger) error {
 	}
 	rt := router.New(deployments, func() *breaker.Breaker { return breaker.New(breaker.Config{}, time.Now) },
 		rand.New(rand.NewSource(time.Now().UnixNano())), policy)
-	p := proxy.New(proxy.Deps{Client: client, Router: rt}, proxy.Options{ChanSize: settings.ChanSize})
+	p := proxy.New(proxy.Deps{
+		Client: client,
+		Router: rt,
+		Retry:  retry.NewBudget(settings.RetryRatio, settings.RetryFloor, 10*time.Second, time.Now),
+	}, proxy.Options{ChanSize: settings.ChanSize})
 	handler := api.NewServer(api.Deps{Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
 
 	srv := &http.Server{
