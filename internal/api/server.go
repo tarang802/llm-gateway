@@ -27,6 +27,7 @@ type Deps struct {
 	// nil disables budgeting (and max_tokens clamping).
 	Budget interface {
 		Reserve(ctx context.Context, req budget.ReserveReq) (*budget.Reservation, error)
+		Extend(ctx context.Context, r *budget.Reservation, extra int64) error
 		Settle(ctx context.Context, r *budget.Reservation, actual int64, provider string) (int64, error)
 		Release(ctx context.Context, r *budget.Reservation) error
 	}

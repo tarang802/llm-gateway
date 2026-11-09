@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/breaker"
+	"github.com/tarang802/llm-gateway/internal/budget"
 	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/retry"
 	"github.com/tarang802/llm-gateway/internal/router"
@@ -22,7 +23,7 @@ import (
 type Deps struct {
 	Client *upstream.Client
 	Router *router.Router
-	Retry  *retry.Budget // nil disables retries
+	Retry  *retry.Budget // nil disables retries, restarts and continuations
 }
 
 // Options tunes the proxy.
@@ -33,21 +34,55 @@ type Options struct {
 	// Sleep, when non-nil, replaces retry.Backoff: it returns the delay before
 	// retry number retryIndex (0 for the first retry). Test hook.
 	Sleep func(retryIndex int) time.Duration
+
+	Strategy    Strategy            // mid-stream failover strategy; empty means A
+	Overrides   map[string]Strategy // per-model strategy, keyed by requested model
+	HoldBackN   int                 // chunks strategy D holds before the first flush (8)
+	SpliceBound int                 // longest overlap strategy C looks for, in bytes (200)
+	// BeforeFirstSend, when non-nil, runs in the writer before each attempt's
+	// first Send; upstreamFailed is closed once that attempt's upstream has
+	// failed. Test hook: it lets a test make the writer lag the reader.
+	BeforeFirstSend func(upstreamFailed <-chan struct{})
+}
+
+// DeploymentUsage is what one attempt that received upstream data consumed.
+type DeploymentUsage struct {
+	Deployment     string
+	Usage          upstream.Usage // zero when the upstream reported none
+	OutputText     string         // all text received from the upstream, flushed or not
+	EstInputTokens int            // budget.EstimateInputTokens of the attempt's request
 }
 
 // Outcome is the result of serving one request.
 type Outcome struct {
-	Deployments []string       // deployment names attempted, in order
-	Attempts    int            // upstream attempts made
-	Usage       upstream.Usage // zero value when the upstream reported none
-	OutputText  string         // text flushed to the sink
-	Flushed     int            // chunks flushed to the sink
-	Err         error
-	ErrKind     upstream.Kind
+	Deployments   []string          // deployment names attempted, in order
+	Attempts      int               // upstream attempts made
+	PerDeployment []DeploymentUsage // one entry per attempt that received upstream data
+	Usage         upstream.Usage    // sum of PerDeployment usage
+	OutputText    string            // text flushed to the sink, across attempts
+	Flushed       int               // chunks flushed to the sink, across attempts
+	Err           error
+	ErrKind       upstream.Kind
 	// ClientGone is true when the last attempt ended because the client went
 	// away: a sink error (including a slow-client write timeout) or the
 	// request context being done, backoff included.
-	ClientGone bool
+	ClientGone   bool
+	Strategy     Strategy // failover strategy applied to this request
+	FailoverUsed bool     // a restart or continuation attempt was made
+}
+
+// ServeOption adjusts one Serve call.
+type ServeOption func(*serveOpts)
+
+type serveOpts struct {
+	extend func(ctx context.Context, extra int64) error
+}
+
+// WithExtend lets Serve grow the request's budget reservation by extra
+// micro-USD before a restart or continuation. Without it, strategy C cannot
+// continue and behaves as A; B and D restarts still run.
+func WithExtend(f func(ctx context.Context, extra int64) error) ServeOption {
+	return func(o *serveOpts) { o.extend = f }
 }
 
 // Proxy serves chat requests.
@@ -70,6 +105,15 @@ func New(deps Deps, opts Options) *Proxy {
 	if opts.RetryCap <= 0 {
 		opts.RetryCap = time.Second
 	}
+	if opts.Strategy == "" {
+		opts.Strategy = StrategyA
+	}
+	if opts.HoldBackN <= 0 {
+		opts.HoldBackN = 8
+	}
+	if opts.SpliceBound <= 0 {
+		opts.SpliceBound = 200
+	}
 	return &Proxy{deps: deps, opts: opts, rnd: rand.New(rand.NewSource(time.Now().UnixNano()))}
 }
 
@@ -84,16 +128,31 @@ func (p *Proxy) backoff(retryIndex int) time.Duration {
 
 // Serve runs req against a deployment picked by the router and streams the
 // result into sink. An attempt that fails before any upstream byte arrived is
-// retried on another deployment while the retry budget allows. It returns once
+// retried on another deployment while the retry budget allows; a failure after
+// that is handled by the request's failover strategy (see failover.go). Every
+// retry, restart and continuation passes the same gate: retry budget, backoff,
+// a breaker-admitted pick of an untried deployment and, once an earlier
+// attempt has consumed upstream tokens, a budget extension. If any of them
+// refuses, the last attempt's outcome stands (strategy A). Serve returns once
 // the stream has ended or failed; the outcome says which. ctx is the client's
 // request context.
-func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream.Sink) Outcome {
-	var out Outcome
+func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream.Sink, opts ...ServeOption) Outcome {
+	var so serveOpts
+	for _, o := range opts {
+		o(&so)
+	}
+	out := Outcome{Strategy: p.strategyFor(req.Model)}
 	tried := map[string]bool{}
 	maxAttempts := len(p.deps.Router.Candidates(req.Model))
 	if p.deps.Retry != nil {
 		p.deps.Retry.RecordAttempt()
 	}
+	var (
+		cur        = req // the request the next attempt sends
+		continuing bool  // cur continues text the client already has
+		failover   bool  // the next attempt is a restart or continuation
+		content    int   // content chunks flushed so far
+	)
 	for retryIdx := 0; ; retryIdx++ {
 		d, report, err := p.deps.Router.Pick(req.Model, tried)
 		if err != nil {
@@ -104,12 +163,31 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 			out.ErrKind = upstream.KindNone
 			return out
 		}
-		tried[d.Name] = true
-		retryable := p.attempt(ctx, req, sink, d, report, &out)
-		if !retryable || p.deps.Retry == nil || out.Attempts >= maxAttempts {
-			return out
+		// The original reservation covers one attempt at the dearest
+		// deployment; any attempt after one that consumed tokens needs more.
+		if len(out.PerDeployment) > 0 && so.extend != nil {
+			if err := so.extend(ctx, budget.MaxCost(d, budget.EstimateInputTokens(cur.Messages), maxTokensOf(cur))); err != nil {
+				report(breaker.Ignore, 0)
+				return out
+			}
 		}
-		if !p.deps.Retry.TryRetry() {
+		tried[d.Name] = true
+		if failover {
+			out.FailoverUsed = true
+		}
+		res := p.attempt(ctx, cur, sink, d, report, &out, continuing)
+		content += res.content
+
+		switch p.next(&out, res, so.extend != nil) {
+		case actStop:
+			return out
+		case actRetry: // same request, another deployment
+		case actRestart:
+			cur, continuing, failover = req, false, true
+		case actContinue:
+			cur, continuing, failover = continuationRequest(req, out.OutputText, content), true, true
+		}
+		if p.deps.Retry == nil || out.Attempts >= maxAttempts || !p.deps.Retry.TryRetry() {
 			return out
 		}
 		t := time.NewTimer(p.backoff(retryIdx))
@@ -125,11 +203,16 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 	}
 }
 
-// attempt makes one upstream attempt on d and records its result in out. It
-// reports whether the failure is retryable: the upstream gave us nothing (the
-// stream never opened) and the failure was neither the client's fault nor a
-// cancellation.
-func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stream.Sink, d config.Deployment, report func(breaker.Outcome, time.Duration), out *Outcome) (retryable bool) {
+// attemptResult is what Serve needs from one attempt beyond the Outcome.
+type attemptResult struct {
+	received  bool // the upstream stream opened (at least one event arrived)
+	retryable bool // nothing received, and neither the client's fault nor a cancellation
+	content   int  // content chunks this attempt flushed
+}
+
+// attempt makes one upstream attempt on d and records its result in out.
+// continuing splices the stream onto out.OutputText.
+func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stream.Sink, d config.Deployment, report func(breaker.Outcome, time.Duration), out *Outcome, continuing bool) attemptResult {
 	// Every admitted attempt must report exactly once on every path, or a
 	// half-open breaker wedges. Default to Ignore until an outcome is decided.
 	outcome, retryAfter := breaker.Ignore, time.Duration(0)
@@ -148,18 +231,45 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 		out.ErrKind = kind(ctx, err)
 		out.ClientGone = ctx.Err() != nil
 		outcome, retryAfter = verdict(out.ErrKind, err)
-		return out.ErrKind != upstream.KindClient && out.ErrKind != upstream.KindCanceled
+		return attemptResult{retryable: out.ErrKind != upstream.KindClient && out.ErrKind != upstream.KindCanceled}
 	}
 	p.deps.Router.ObserveTTFT(d.Name, time.Since(start))
 	defer st.Close()
 
-	res := stream.Pump(actx, st, sink, stream.Options{ChanSize: p.opts.ChanSize})
-	out.Flushed = res.Flushed
-	out.OutputText = res.Text
-	if res.Usage != nil {
-		out.Usage = *res.Usage
+	rs := newRecvSource(st)
+	var src stream.Source = rs
+	if continuing {
+		src = newSpliceSource(rs, out.OutputText, p.opts.SpliceBound)
 	}
+	// B and C drop chunks still queued when the upstream fails before the
+	// first flush, so a restart starts from a clean client stream. D's window
+	// is its hold-back alone: once N chunks arrived they are flushed even if
+	// the upstream fails right after.
+	discard := out.Strategy == StrategyB || out.Strategy == StrategyC
+	as := &attemptSink{sink: sink, failed: rs.failed, hook: p.opts.BeforeFirstSend, discard: discard}
+	popts := stream.Options{ChanSize: p.opts.ChanSize}
+	if out.Strategy == StrategyD {
+		popts.HoldBack = p.opts.HoldBackN
+	}
+	res := stream.Pump(actx, src, as, popts)
+
+	// Pump has joined its reader goroutine, so rs is safe to read.
+	out.Flushed += res.Flushed
+	out.OutputText += res.Text
+	du := DeploymentUsage{Deployment: d.Name, OutputText: rs.text.String(), EstInputTokens: budget.EstimateInputTokens(req.Messages)}
+	if res.Usage != nil {
+		du.Usage = *res.Usage
+		out.Usage.PromptTokens += du.Usage.PromptTokens
+		out.Usage.CompletionTokens += du.Usage.CompletionTokens
+	}
+	out.PerDeployment = append(out.PerDeployment, du)
+	result := attemptResult{received: true, content: as.content}
+
 	switch {
+	case errors.Is(res.SinkErr, errDiscarded):
+		out.Err = rs.err
+		out.ErrKind = kind(ctx, rs.err)
+		out.ClientGone = ctx.Err() != nil
 	case res.SinkErr != nil:
 		// The client is gone; any source error is just our Close.
 		out.Err = res.SinkErr
@@ -171,11 +281,10 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 		out.ClientGone = ctx.Err() != nil
 	default:
 		outcome = breaker.Success
-		return false
+		return result
 	}
 	outcome, retryAfter = verdict(out.ErrKind, out.Err)
-	// The stream started: that is mid-stream failure, not a pre-first-byte retry.
-	return false
+	return result
 }
 
 // verdict maps a failure to what the breaker should hear about it.

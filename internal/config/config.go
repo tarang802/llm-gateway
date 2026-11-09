@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -72,7 +73,8 @@ func Load(path string) ([]Deployment, error) {
 // Settings holds process-level configuration read from the environment.
 type Settings struct {
 	ListenAddr, RedisURL, DatabaseURL, AdminToken, DeploymentsPath string
-	Strategy                                                       string // "A" | "B" | "C" | "D"
+	Strategy                                                       string            // "A" | "B" | "C" | "D"
+	FailoverOverrides                                              map[string]string // model -> strategy, from FAILOVER_OVERRIDES
 	HoldBackN, ChanSize, Instances                                 int
 	WriteTimeout, FirstByteTimeout, IdleTimeout, ReservationTTL    time.Duration
 	LimiterMode                                                    string // "fail_open" | "fail_closed" | "local_fraction"
@@ -173,6 +175,9 @@ func FromEnv() (Settings, error) {
 	default:
 		return Settings{}, fmt.Errorf("FAILOVER_STRATEGY: %q must be one of A, B, C, D", s.Strategy)
 	}
+	if s.FailoverOverrides, err = parseOverrides(os.Getenv("FAILOVER_OVERRIDES")); err != nil {
+		return Settings{}, err
+	}
 	switch s.LimiterMode {
 	case "fail_open", "fail_closed", "local_fraction":
 	default:
@@ -190,4 +195,30 @@ func FromEnv() (Settings, error) {
 		return Settings{}, fmt.Errorf("GATEWAY_INSTANCES: must be > 0")
 	}
 	return s, nil
+}
+
+// parseOverrides reads FAILOVER_OVERRIDES: comma-separated model=Strategy
+// pairs, e.g. "gpt-small=C,gpt-big=D".
+func parseOverrides(v string) (map[string]string, error) {
+	out := map[string]string{}
+	if strings.TrimSpace(v) == "" {
+		return out, nil
+	}
+	for _, pair := range strings.Split(v, ",") {
+		model, st, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		model, st = strings.TrimSpace(model), strings.TrimSpace(st)
+		if !ok || model == "" {
+			return nil, fmt.Errorf("FAILOVER_OVERRIDES: %q must be model=Strategy", pair)
+		}
+		switch st {
+		case "A", "B", "C", "D":
+		default:
+			return nil, fmt.Errorf("FAILOVER_OVERRIDES: %q: strategy must be one of A, B, C, D", pair)
+		}
+		if _, dup := out[model]; dup {
+			return nil, fmt.Errorf("FAILOVER_OVERRIDES: model %q listed twice", model)
+		}
+		out[model] = st
+	}
+	return out, nil
 }

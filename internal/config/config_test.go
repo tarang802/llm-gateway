@@ -116,3 +116,25 @@ func TestFromEnvRouting(t *testing.T) {
 		t.Fatalf("want ROUTING error, got %v", err)
 	}
 }
+
+func TestFromEnvFailoverOverrides(t *testing.T) {
+	t.Setenv("FAILOVER_OVERRIDES", "gpt-small=C, gpt-big=D")
+	s, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.FailoverOverrides) != 2 || s.FailoverOverrides["gpt-small"] != "C" || s.FailoverOverrides["gpt-big"] != "D" {
+		t.Fatalf("overrides = %v", s.FailoverOverrides)
+	}
+	for _, bad := range []string{"gpt-small=Z", "gpt-small", "=C", "gpt-small=C,gpt-small=D"} {
+		t.Setenv("FAILOVER_OVERRIDES", bad)
+		if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "FAILOVER_OVERRIDES") {
+			t.Fatalf("%q: want FAILOVER_OVERRIDES error, got %v", bad, err)
+		}
+	}
+	t.Setenv("FAILOVER_OVERRIDES", "")
+	s, err = FromEnv()
+	if err != nil || len(s.FailoverOverrides) != 0 {
+		t.Fatalf("empty: %v %v", s.FailoverOverrides, err)
+	}
+}

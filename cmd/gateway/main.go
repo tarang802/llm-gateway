@@ -92,11 +92,20 @@ func run(log *slog.Logger) error {
 	}
 	rt := router.New(deployments, func() *breaker.Breaker { return breaker.New(breaker.Config{}, time.Now) },
 		rand.New(rand.NewSource(time.Now().UnixNano())), policy)
+	overrides := make(map[string]proxy.Strategy, len(settings.FailoverOverrides))
+	for model, st := range settings.FailoverOverrides {
+		overrides[model] = proxy.Strategy(st) // validated by config.FromEnv
+	}
 	p := proxy.New(proxy.Deps{
 		Client: client,
 		Router: rt,
 		Retry:  retry.NewBudget(settings.RetryRatio, settings.RetryFloor, 10*time.Second, time.Now),
-	}, proxy.Options{ChanSize: settings.ChanSize})
+	}, proxy.Options{
+		ChanSize:  settings.ChanSize,
+		Strategy:  proxy.Strategy(settings.Strategy),
+		Overrides: overrides,
+		HoldBackN: settings.HoldBackN,
+	})
 	handler := api.NewServer(api.Deps{Auth: authn, Limiter: lim, Budget: budgets, Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
 
 	srv := &http.Server{
