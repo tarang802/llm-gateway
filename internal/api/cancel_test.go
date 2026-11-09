@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"sync/atomic"
 	"bufio"
 	"context"
 	"fmt"
@@ -39,6 +40,47 @@ func eventually(t *testing.T, d time.Duration, what string, f func() bool) {
 // gatewayWith builds a gateway in front of one fake provider.
 func gatewayWith(t *testing.T, fp *fakeprovider.Provider, writeTimeout, upstreamTimeout time.Duration) *httptest.Server {
 	t.Helper()
+	return gatewayWrapped(t, fp, writeTimeout, upstreamTimeout, nil)
+}
+
+// stallWriter records when a client write first blocks (takes >= 100ms), which
+// marks the moment the client stopped draining its connection (a write in
+// flight for 100ms or more).
+type stallWriter struct {
+	http.ResponseWriter
+	first *atomic.Int64 // unix nanos at which the write now in flight began; 0 when idle
+}
+
+func (w stallWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// begin and end bracket a client write; the test sees a write in flight for
+// 100ms or more as the stall point.
+func (w stallWriter) begin() time.Time {
+	start := time.Now()
+	w.first.Store(start.UnixNano())
+	return start
+}
+
+func (w stallWriter) end() { w.first.Store(0) }
+
+func (w stallWriter) Write(b []byte) (int, error) {
+	w.begin()
+	defer w.end()
+	return w.ResponseWriter.Write(b)
+}
+
+// FlushError is where a full socket usually blocks (writes only fill the
+// server's 4KB buffer).
+func (w stallWriter) FlushError() error {
+	w.begin()
+	defer w.end()
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w stallWriter) Flush() { _ = w.FlushError() }
+
+func gatewayWrapped(t *testing.T, fp *fakeprovider.Provider, writeTimeout, upstreamTimeout time.Duration, wrap func(http.Handler) http.Handler) *httptest.Server {
+	t.Helper()
 	up := httptest.NewServer(fp)
 	t.Cleanup(up.Close)
 	ds := []config.Deployment{{Name: "fake", Adapter: "openai", BaseURL: up.URL, Model: "gpt-small",
@@ -49,7 +91,11 @@ func gatewayWith(t *testing.T, fp *fakeprovider.Provider, writeTimeout, upstream
 		Client: upstream.NewClient(&http.Client{}, upstreamTimeout, upstreamTimeout),
 		Router: rt,
 	}, proxy.Options{ChanSize: 64})
-	gw := httptest.NewServer(api.NewServer(api.Deps{Proxy: p, Router: rt, WriteTimeout: writeTimeout}))
+	var h http.Handler = api.NewServer(api.Deps{Proxy: p, Router: rt, WriteTimeout: writeTimeout})
+	if wrap != nil {
+		h = wrap(h)
+	}
+	gw := httptest.NewServer(h)
 	t.Cleanup(gw.Close)
 	return gw
 }
@@ -110,30 +156,69 @@ func TestDisconnectCancelsUpstream(t *testing.T) {
 	}
 }
 
-// TestSlowClientDisconnected: a client that stops reading is dropped after the
-// write timeout and the upstream call is canceled.
-func TestSlowClientDisconnected(t *testing.T) {
+// stallClient connects a client that never reads and returns it with the time
+// the gateway's first client write blocked (the stall point).
+func stallClient(t *testing.T, writeTimeout time.Duration) (*fakeprovider.Provider, *net.TCPConn, time.Time) {
+	t.Helper()
 	fp := fakeprovider.New(fakeprovider.Options{TokensPerSec: 100000})
-	gw := gatewayWith(t, fp, 500*time.Millisecond, 2*time.Second)
-
+	var first atomic.Int64
+	gw := gatewayWrapped(t, fp, writeTimeout, 30*time.Second, func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.ServeHTTP(stallWriter{w, &first}, r)
+		})
+	})
 	c := dialStalled(t, gw.Listener.Addr().String(), bigBody(10_000_000))
-	defer c.Close()
-	start := time.Now()
+	t.Cleanup(func() { c.Close() })
+	// Output volume (10M tokens at 100k/s) keeps the buffers filling until a
+	// write blocks; that is the stall point.
+	var stall int64
+	eventually(t, 30*time.Second, "a gateway write to block", func() bool {
+		v := first.Load()
+		if v != 0 && time.Since(time.Unix(0, v)) >= 100*time.Millisecond {
+			stall = v
+			return true
+		}
+		return false
+	})
+	return fp, c, time.Unix(0, stall)
+}
 
-	// The client never reads, so the gateway's socket buffers fill and the
-	// write deadline must fire. The upstream then sees its request canceled.
-	eventually(t, 15*time.Second, "upstream cancel after stall", func() bool { return !fp.Stats().LastCancelAt.IsZero() })
-	t.Logf("upstream canceled %v after client stalled", time.Since(start))
+// TestSlowClientDisconnected: with a 500ms write timeout, a client that stops
+// reading is dropped and the upstream canceled within 2s of the stall, and not
+// before the write timeout could have fired.
+func TestSlowClientDisconnected(t *testing.T) {
+	fp, c, stall := stallClient(t, 500*time.Millisecond)
 
-	// The gateway closed its side: draining the client socket reaches EOF/reset.
+	eventually(t, 10*time.Second, "upstream cancel", func() bool { return !fp.Stats().LastCancelAt.IsZero() })
+	lat := fp.Stats().LastCancelAt.Sub(stall)
+	t.Logf("upstream canceled %v after the stall", lat)
+	if lat > 2*time.Second {
+		t.Fatalf("upstream canceled %v after stall, want <= 2s", lat)
+	}
+	if lat < 400*time.Millisecond {
+		t.Fatalf("upstream canceled %v after stall, before the 500ms write timeout", lat)
+	}
+
+	// The gateway closed the socket: draining reaches EOF or a reset, not a timeout.
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 	n, err := io.Copy(io.Discard, c)
 	t.Logf("drained %d bytes then %v", n, err)
 	if ne, ok := err.(net.Error); ok && ne.Timeout() {
-		t.Fatal("connection still open 2s after the upstream was canceled")
+		t.Fatal("connection still open after the upstream was canceled")
 	}
 	if fp.Stats().Completed != 0 {
 		t.Fatal("upstream completed")
+	}
+}
+
+// TestSlowClientNegativeControl: with a 10s write timeout the same stalled
+// client must still be connected 2s after the stall, so the test above is
+// really measuring the write deadline.
+func TestSlowClientNegativeControl(t *testing.T) {
+	fp, _, stall := stallClient(t, 10*time.Second)
+	time.Sleep(time.Until(stall.Add(2 * time.Second)))
+	if at := fp.Stats().LastCancelAt; !at.IsZero() {
+		t.Fatalf("upstream canceled %v after stall with a 10s write timeout", at.Sub(stall))
 	}
 }
 
@@ -146,6 +231,7 @@ func TestMemoryPerStreamBounded(t *testing.T) {
 	// default 2s upstream timeouts, which is load noise, not what is measured.
 	gw := gatewayWith(t, fp, 60*time.Second, 60*time.Second)
 
+	startG := runtime.NumGoroutine()
 	// Warm up with a few streams so one-time runtime and library allocations
 	// (type caches, pools, race-detector state) are in the baseline.
 	var warm []*net.TCPConn
@@ -157,10 +243,11 @@ func TestMemoryPerStreamBounded(t *testing.T) {
 	for _, c := range warm {
 		c.Close()
 	}
-	eventually(t, 15*time.Second, "warm-up streams to end", func() bool { return runtime.NumGoroutine() < 40 })
+	eventually(t, 15*time.Second, "warm-up streams to end", func() bool { return runtime.NumGoroutine() <= startG+10 })
 	reqBase := fp.Stats().Requests
 
 	runtime.GC()
+	runtime.GC() // twice: the second sweeps what the first still saw as live
 	time.Sleep(50 * time.Millisecond)
 	baseG := runtime.NumGoroutine()
 	var before runtime.MemStats
@@ -181,14 +268,19 @@ func TestMemoryPerStreamBounded(t *testing.T) {
 	streams := fp.Stats().Requests - reqBase
 
 	runtime.GC()
+	runtime.GC() // twice: the second sweeps what the first still saw as live
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
-	growth := int64(after.HeapInuse) - int64(before.HeapInuse)
-	per := growth / streams
-	t.Logf("HeapInuse %d -> %d, per stream %d bytes (%d streams), goroutines %d -> %d",
-		before.HeapInuse, after.HeapInuse, per, streams, baseG, runtime.NumGoroutine())
+	// HeapAlloc after a GC is the live heap. HeapInuse also counts span
+	// fragmentation, which swings by +-50% between runs in this in-process
+	// harness (the fake provider's own streams live in the same heap), so it
+	// is logged but the bound is asserted on live bytes.
+	per := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) / streams
+	inuse := (int64(after.HeapInuse) - int64(before.HeapInuse)) / streams
+	t.Logf("live heap %d -> %d, per stream %d bytes (HeapInuse per stream %d), %d streams, goroutines %d -> %d",
+		before.HeapAlloc, after.HeapAlloc, per, inuse, streams, baseG, runtime.NumGoroutine())
 	if per >= 256*1024 {
-		t.Fatalf("per-stream heap growth %d bytes >= 256KB", per)
+		t.Fatalf("per-stream live heap growth %d bytes >= 256KB", per)
 	}
 
 	for _, c := range conns {
