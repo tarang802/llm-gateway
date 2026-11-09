@@ -181,3 +181,70 @@ func TestRemaining(t *testing.T) {
 		t.Fatalf("after expiry remaining = %v, %v", got, err)
 	}
 }
+
+func TestInsertInTransactionDuplicate(t *testing.T) {
+	s := testenv.Postgres(t)
+	ctx := context.Background()
+	mustTenant(t, s, "acme", 1000)
+	exp := time.Now().Add(time.Minute)
+	first := row("acme", "idem-tx", 10, exp)
+	if err := s.InsertReserved(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := s.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	err = s.On(tx).InsertReserved(ctx, row("acme", "idem-tx", 99, exp))
+	if !errors.Is(err, ledger.ErrDuplicateKey) {
+		t.Fatalf("err in tx = %v, want ErrDuplicateKey", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ByIdempotencyKey(ctx, "acme", "idem-tx")
+	if err != nil || got.RequestID != first.RequestID {
+		t.Fatalf("ByIdempotencyKey = %+v, %v", got, err)
+	}
+	if _, err := s.ByIdempotencyKey(ctx, "acme", "nope"); !errors.Is(err, ledger.ErrNotFound) {
+		t.Fatalf("missing key err = %v, want ErrNotFound", err)
+	}
+
+	// A committed insert through a view is visible.
+	tx2, err := s.Pool().Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := row("acme", "idem-tx2", 5, exp)
+	if err := s.On(tx2).InsertReserved(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ByIdempotencyKey(ctx, "acme", "idem-tx2"); err != nil || got.Reserved != 5 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestAddReserved(t *testing.T) {
+	s := testenv.Postgres(t)
+	ctx := context.Background()
+	mustTenant(t, s, "acme", 1000)
+	r := row("acme", "", 100, time.Now().Add(time.Minute))
+	if err := s.InsertReserved(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.AddReserved(ctx, r.RequestID, 50)
+	if err != nil || got.Reserved != 150 || got.Status != "reserved" || got.Settled != nil {
+		t.Fatalf("AddReserved = %+v, %v", got, err)
+	}
+	if _, err := s.Release(ctx, r.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddReserved(ctx, r.RequestID, 50); !errors.Is(err, ledger.ErrNotReserved) {
+		t.Fatalf("AddReserved after release err = %v, want ErrNotReserved", err)
+	}
+}

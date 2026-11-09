@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/tarang802/llm-gateway/internal/budget"
 	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/limiter"
 	"github.com/tarang802/llm-gateway/internal/proxy"
@@ -21,6 +22,13 @@ type Deps struct {
 	// Limiter rate-limits each authenticated tenant; nil disables limiting.
 	Limiter interface {
 		Allow(ctx context.Context, tenant string, rpm, burst int) (limiter.Decision, error)
+	}
+	// Budget reserves money before the upstream call and settles it after;
+	// nil disables budgeting (and max_tokens clamping).
+	Budget interface {
+		Reserve(ctx context.Context, req budget.ReserveReq) (*budget.Reservation, error)
+		Settle(ctx context.Context, r *budget.Reservation, actual int64, provider string) (int64, error)
+		Release(ctx context.Context, r *budget.Reservation) error
 	}
 	Proxy        *proxy.Proxy
 	Router       *router.Router

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -14,7 +15,10 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tarang802/llm-gateway/internal/auth"
+	"github.com/tarang802/llm-gateway/internal/budget"
+	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/router"
@@ -85,6 +89,9 @@ func slowOr(err error) error {
 }
 
 func (s *sseSink) done() {
+	if !s.started {
+		s.start() // a stream with no chunks still answers as SSE
+	}
 	_ = s.deadline()
 	_ = s.sw.WriteDone()
 	_ = s.sw.Flush()
@@ -171,14 +178,134 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.deps.Budget == nil {
+		s.serve(w, r, req)
+		return
+	}
+	s.serveBudgeted(w, r, req, tenant.ID)
+}
+
+func (s *server) serve(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest) proxy.Outcome {
 	if req.Stream {
-		s.serveStream(w, r, req)
-	} else {
-		s.serveBuffered(w, r, req)
+		return s.serveStream(w, r, req)
+	}
+	return s.serveBuffered(w, r, req)
+}
+
+// serveBudgeted bounds max_tokens, reserves the request's maximum cost on the
+// most expensive candidate deployment, serves it, then settles what it
+// actually cost or releases the hold if nothing was produced.
+func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest, tenantID string) {
+	cands := s.deps.Router.Candidates(req.Model)
+	if len(cands) == 0 {
+		writeError(w, http.StatusBadRequest, "model_not_found", "no deployment serves the requested model")
+		return
+	}
+	inputTokens := budget.EstimateInputTokens(req.Messages)
+	maxTokens := math.MaxInt
+	var tooLong, badMax bool
+	for _, d := range cands {
+		n, err := budget.ClampMaxTokens(req.MaxTokens, d.MaxContext, inputTokens)
+		switch {
+		case errors.Is(err, budget.ErrPromptTooLong):
+			tooLong = true
+		case errors.Is(err, budget.ErrBadMaxTokens):
+			badMax = true
+		default:
+			maxTokens = min(maxTokens, n)
+		}
+	}
+	if tooLong {
+		writeError(w, http.StatusBadRequest, "prompt_too_long", "the prompt does not fit the model context")
+		return
+	}
+	if badMax {
+		writeError(w, http.StatusBadRequest, "invalid_max_tokens", "max_tokens must be a positive integer")
+		return
+	}
+	// Every deployment gets the smallest bound, so none can produce more than
+	// was reserved.
+	req.MaxTokens = &maxTokens
+	var amount int64
+	for _, d := range cands {
+		amount = max(amount, budget.MaxCost(d, inputTokens, maxTokens))
+	}
+
+	res, err := s.deps.Budget.Reserve(r.Context(), budget.ReserveReq{
+		RequestID:      uuid.New(),
+		TenantID:       tenantID,
+		IdempotencyKey: r.Header.Get("Idempotency-Key"),
+		Amount:         amount,
+	})
+	var dup *ledger.ErrDuplicate
+	switch {
+	case errors.As(err, &dup):
+		writeDuplicate(w, dup.Existing)
+		return
+	case errors.Is(err, budget.ErrInsufficient):
+		writeError(w, http.StatusPaymentRequired, "budget_exceeded", "the tenant budget cannot cover this request")
+		return
+	case err != nil:
+		if r.Context().Err() != nil {
+			return // client went away
+		}
+		writeError(w, http.StatusServiceUnavailable, "budget_unavailable", "budget store is unavailable")
+		return
+	}
+
+	out := s.serve(w, r, req)
+
+	// The client may be gone; the money still has to be accounted for.
+	ctx := context.WithoutCancel(r.Context())
+	last, ok := lastDeployment(cands, out.Deployments)
+	if !ok || (out.Usage.CompletionTokens == 0 && out.OutputText == "") {
+		if err := s.deps.Budget.Release(ctx, res); err != nil {
+			slog.Error("budget release failed", "request_id", res.RequestID, "tenant", tenantID, "err", err)
+		}
+		return
+	}
+	usage := out.Usage
+	if usage == (upstream.Usage{}) {
+		// The stream ended without a usage chunk: estimate the input and
+		// count output bytes, both upper bounds on tokens.
+		usage = upstream.Usage{PromptTokens: inputTokens, CompletionTokens: len(out.OutputText)}
+	}
+	if _, err := s.deps.Budget.Settle(ctx, res, budget.Actual(last, usage), last.Name); err != nil {
+		slog.Error("budget settle failed", "request_id", res.RequestID, "tenant", tenantID, "err", err)
 	}
 }
 
-func (s *server) serveStream(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest) {
+// lastDeployment returns the config of the last deployment attempted.
+func lastDeployment(cands []config.Deployment, attempted []string) (config.Deployment, bool) {
+	if len(attempted) == 0 {
+		return config.Deployment{}, false
+	}
+	name := attempted[len(attempted)-1]
+	for _, d := range cands {
+		if d.Name == name {
+			return d, true
+		}
+	}
+	return config.Deployment{}, false
+}
+
+// writeDuplicate answers a reused Idempotency-Key with the original request.
+func writeDuplicate(w http.ResponseWriter, existing ledger.Row) {
+	body, _ := json.Marshal(struct {
+		Error     errorDetail `json:"error"`
+		RequestID string      `json:"request_id"`
+		Status    string      `json:"status"`
+	}{
+		Error:     errorDetail{Type: "duplicate_request", Message: "a request with this Idempotency-Key already exists"},
+		RequestID: existing.RequestID.String(),
+		Status:    existing.Status,
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_, _ = w.Write(body)
+}
+
+func (s *server) serveStream(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest) proxy.Outcome {
 	sink := newSSESink(w, s.deps.WriteTimeout)
 	out := s.deps.Proxy.Serve(r.Context(), req, sink)
 	switch {
@@ -193,6 +320,7 @@ func (s *server) serveStream(w http.ResponseWriter, r *http.Request, req upstrea
 			sink.errorFrame(typ, out.Err.Error())
 		}
 	}
+	return out
 }
 
 // abortConn drops a client that stopped reading. Closing normally would try to
@@ -209,12 +337,12 @@ func abortConn(w http.ResponseWriter) {
 	_ = conn.Close()
 }
 
-func (s *server) serveBuffered(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest) {
+func (s *server) serveBuffered(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest) proxy.Outcome {
 	sink := &bufferSink{}
 	out := s.deps.Proxy.Serve(r.Context(), req, sink)
 	if out.Err != nil {
 		s.writeOutcomeError(w, out)
-		return
+		return out
 	}
 	var u upstream.Usage
 	if sink.usage != nil {
@@ -238,6 +366,7 @@ func (s *server) serveBuffered(w http.ResponseWriter, r *http.Request, req upstr
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+	return out
 }
 
 // writeOutcomeError reports a failure before anything reached the client.

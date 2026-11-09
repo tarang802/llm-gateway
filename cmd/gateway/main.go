@@ -18,6 +18,7 @@ import (
 	"github.com/tarang802/llm-gateway/internal/api"
 	"github.com/tarang802/llm-gateway/internal/auth"
 	"github.com/tarang802/llm-gateway/internal/breaker"
+	"github.com/tarang802/llm-gateway/internal/budget"
 	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/limiter"
@@ -69,6 +70,17 @@ func run(log *slog.Logger) error {
 	}
 	lim := limiter.New(rdb, mode, settings.Instances)
 	authn := auth.New(store, 30*time.Second, time.Now)
+	budgets := budget.NewManager(store, rdb, settings.ReservationTTL, settings.Reservation)
+	lctx, lcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := budgets.EnsureLoaded(lctx); err != nil {
+		// Not fatal: reservations fail closed (503) and retry the rebuild
+		// until Redis is back.
+		log.Warn("budget counters not loaded at startup", "err", err)
+	}
+	lcancel()
+	if !settings.Reservation {
+		log.Warn("budget reservation is OFF (check-then-spend): tenants can overspend under concurrency")
+	}
 
 	// No overall client timeout: streams are long-lived and bounded by the
 	// per-stream first-byte and idle timeouts instead.
@@ -84,7 +96,7 @@ func run(log *slog.Logger) error {
 		Router: rt,
 		Retry:  retry.NewBudget(settings.RetryRatio, settings.RetryFloor, 10*time.Second, time.Now),
 	}, proxy.Options{ChanSize: settings.ChanSize})
-	handler := api.NewServer(api.Deps{Auth: authn, Limiter: lim, Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
+	handler := api.NewServer(api.Deps{Auth: authn, Limiter: lim, Budget: budgets, Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
 
 	srv := &http.Server{
 		Addr:              settings.ListenAddr,

@@ -29,3 +29,15 @@ func TestSSESinkMapsDeadlineToErrSlowClient(t *testing.T) {
 		t.Fatalf("plain write error must not be ErrSlowClient: %v", err)
 	}
 }
+
+func TestSSESinkDoneWithoutChunksSendsHeaders(t *testing.T) {
+	rec := httptest.NewRecorder()
+	s := newSSESink(rec, time.Second)
+	s.done()
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type %q, want text/event-stream", ct)
+	}
+	if body := rec.Body.String(); body != "data: [DONE]\n\n" {
+		t.Fatalf("body %q, want only [DONE]", body)
+	}
+}

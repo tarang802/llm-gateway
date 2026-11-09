@@ -43,4 +43,5 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go test -race -tags integration ./...
+      # -p 1: integration packages share one Redis DB and flush it per test.
+      - run: go test -race -p 1 -tags integration ./...

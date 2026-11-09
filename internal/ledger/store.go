@@ -27,6 +27,11 @@ var (
 	ErrNotFound = errors.New("ledger: not found")
 	// ErrNotReserved means the row is missing or no longer in the reserved state.
 	ErrNotReserved = errors.New("ledger: request is not in the reserved state")
+	// ErrDuplicateKey is what InsertReserved returns on a view (see On) when
+	// the (tenant, idempotency key) is taken. The surrounding transaction is
+	// aborted, so the existing row cannot be read through it: roll back, then
+	// call ByIdempotencyKey on the Store.
+	ErrDuplicateKey = errors.New("ledger: duplicate idempotency key")
 )
 
 // ErrDuplicate reports an insert that collided on (tenant_id, idempotency_key).
@@ -67,9 +72,26 @@ func HashKey(apiKey string) []byte {
 	return h[:]
 }
 
+// Querier runs statements. *pgxpool.Pool, *pgxpool.Conn and pgx.Tx satisfy it.
+type Querier interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 // Store is a Postgres-backed ledger.
 type Store struct {
 	pool *pgxpool.Pool
+	q    Querier // where statements run: the pool, or a caller's tx/conn
+	view bool    // q is not the pool
+}
+
+// On returns a view of the store whose statements run on q, typically a
+// transaction or a dedicated connection the caller controls (and commits or
+// releases). Only the ledger statements use q; Migrate, Close and Pool still
+// refer to the underlying pool.
+func (s *Store) On(q Querier) *Store {
+	return &Store{pool: s.pool, q: q, view: true}
 }
 
 // Open connects to Postgres.
@@ -82,7 +104,7 @@ func Open(ctx context.Context, url string) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, q: pool}, nil
 }
 
 // Close releases the connection pool.
@@ -150,13 +172,13 @@ func (s *Store) Migrate(ctx context.Context) error {
 // AppliedMigrations returns how many migrations are recorded.
 func (s *Store) AppliedMigrations(ctx context.Context) (int, error) {
 	var n int
-	err := s.pool.QueryRow(ctx, `select count(*) from schema_migrations`).Scan(&n)
+	err := s.q.QueryRow(ctx, `select count(*) from schema_migrations`).Scan(&n)
 	return n, err
 }
 
 // CreateTenant stores a tenant and the sha256 of its API key.
 func (s *Store) CreateTenant(ctx context.Context, t Tenant, apiKey string) error {
-	_, err := s.pool.Exec(ctx,
+	_, err := s.q.Exec(ctx,
 		`insert into tenants (id, api_key_hash, budget_micro_usd, rpm_limit) values ($1, $2, $3, $4)`,
 		t.ID, HashKey(apiKey), t.BudgetMicroUSD, t.RPMLimit)
 	return err
@@ -165,7 +187,7 @@ func (s *Store) CreateTenant(ctx context.Context, t Tenant, apiKey string) error
 // TenantByKeyHash looks a tenant up by the sha256 of its API key.
 func (s *Store) TenantByKeyHash(ctx context.Context, hash []byte) (Tenant, error) {
 	var t Tenant
-	err := s.pool.QueryRow(ctx,
+	err := s.q.QueryRow(ctx,
 		`select id, budget_micro_usd, rpm_limit from tenants where api_key_hash = $1`, hash,
 	).Scan(&t.ID, &t.BudgetMicroUSD, &t.RPMLimit)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -185,8 +207,9 @@ func scanRow(r pgx.Row) (Row, error) {
 }
 
 // InsertReserved records a new reservation. A reused (tenant, idempotency key)
-// returns *ErrDuplicate carrying the row that already holds it. An empty
-// IdempotencyKey is stored as NULL and never collides.
+// returns *ErrDuplicate carrying the row that already holds it; on a view (see
+// On) it returns ErrDuplicateKey instead. An empty IdempotencyKey is stored as
+// NULL and never collides.
 func (s *Store) InsertReserved(ctx context.Context, r Row) error {
 	var key *string
 	if r.IdempotencyKey != "" {
@@ -196,14 +219,16 @@ func (s *Store) InsertReserved(ctx context.Context, r Row) error {
 	if created.IsZero() {
 		created = time.Now()
 	}
-	_, err := s.pool.Exec(ctx,
+	_, err := s.q.Exec(ctx,
 		`insert into ledger (request_id, tenant_id, idempotency_key, reserved_micro_usd, status, created_at, expires_at)
 		 values ($1, $2, $3, $4, 'reserved', $5, $6)`,
 		r.RequestID, r.TenantID, key, r.Reserved, created, r.ExpiresAt)
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == pgUniqueViolation && pe.ConstraintName == idempotencyUnique && key != nil {
-		existing, qerr := scanRow(s.pool.QueryRow(ctx,
-			`select `+rowCols+` from ledger where tenant_id = $1 and idempotency_key = $2`, r.TenantID, *key))
+		if s.view {
+			return ErrDuplicateKey
+		}
+		existing, qerr := s.ByIdempotencyKey(ctx, r.TenantID, *key)
 		if qerr != nil {
 			return qerr
 		}
@@ -212,8 +237,30 @@ func (s *Store) InsertReserved(ctx context.Context, r Row) error {
 	return err
 }
 
+// ByIdempotencyKey returns the row holding (tenant, key), or ErrNotFound.
+func (s *Store) ByIdempotencyKey(ctx context.Context, tenant, key string) (Row, error) {
+	row, err := scanRow(s.q.QueryRow(ctx,
+		`select `+rowCols+` from ledger where tenant_id = $1 and idempotency_key = $2`, tenant, key))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Row{}, ErrNotFound
+	}
+	return row, err
+}
+
+// AddReserved grows an open reservation by extra and returns the updated row;
+// ErrNotReserved if it is no longer reserved.
+func (s *Store) AddReserved(ctx context.Context, id uuid.UUID, extra int64) (Row, error) {
+	row, err := scanRow(s.q.QueryRow(ctx,
+		`update ledger set reserved_micro_usd = reserved_micro_usd + $2
+		 where request_id = $1 and status = 'reserved' returning `+rowCols, id, extra))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Row{}, ErrNotReserved
+	}
+	return row, err
+}
+
 func (s *Store) transition(ctx context.Context, id uuid.UUID, set string, args ...any) (Row, error) {
-	row, err := scanRow(s.pool.QueryRow(ctx,
+	row, err := scanRow(s.q.QueryRow(ctx,
 		`update ledger set `+set+`, settled_at = now() where request_id = $1 and status = 'reserved' returning `+rowCols,
 		append([]any{id}, args...)...))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -235,7 +282,7 @@ func (s *Store) Release(ctx context.Context, id uuid.UUID) (Row, error) {
 // ExpireStale charges the full reservation of every reserved row past its
 // expiry and returns the rows it changed.
 func (s *Store) ExpireStale(ctx context.Context, now time.Time) ([]Row, error) {
-	rows, err := s.pool.Query(ctx,
+	rows, err := s.q.Query(ctx,
 		`update ledger set status = 'expired', settled_micro_usd = reserved_micro_usd, settled_at = now()
 		 where status = 'reserved' and expires_at < $1 returning `+rowCols, now)
 	if err != nil {
@@ -256,7 +303,7 @@ func (s *Store) ExpireStale(ctx context.Context, now time.Time) ([]Row, error) {
 // Remaining returns, for every tenant, budget minus settled/expired spend minus
 // open reservations. Tenants with no ledger rows have their full budget.
 func (s *Store) Remaining(ctx context.Context) (map[string]int64, error) {
-	rows, err := s.pool.Query(ctx, `
+	rows, err := s.q.Query(ctx, `
 		select t.id, t.budget_micro_usd - coalesce(sum(case
 				when l.status in ('settled', 'expired') then l.settled_micro_usd
 				when l.status = 'reserved' then l.reserved_micro_usd
