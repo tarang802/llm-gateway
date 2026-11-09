@@ -127,20 +127,59 @@ func TenantFrom(ctx context.Context) (ledger.Tenant, bool) {
 	return t, ok
 }
 
+// Request outcomes, the label values of gateway_requests_total.
+const (
+	outOK            = "ok"
+	outClientError   = "client_error"
+	outUnauthorized  = "unauthorized"
+	outRateLimited   = "rate_limited"
+	outBudgetExceed  = "budget_exceeded"
+	outDuplicate     = "duplicate"
+	outUpstreamError = "upstream_error"
+	outNoHealthy     = "no_healthy"
+	outUnavailable   = "unavailable"
+	outClientGone    = "client_gone"
+)
+
+// handleChat counts every chat request once, by outcome, and times it.
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	outcome := s.chat(w, r)
+	s.deps.Metrics.Request(outcome)
+	s.deps.Metrics.StreamDuration(time.Since(start))
+}
+
+// outcomeOf classifies a served request for the requests metric.
+func outcomeOf(out proxy.Outcome) string {
+	switch {
+	case out.Err == nil:
+		return outOK
+	case errors.Is(out.Err, router.ErrUnknownModel):
+		return outClientError
+	case errors.Is(out.Err, router.ErrNoHealthy):
+		return outNoHealthy
+	case out.ClientGone || out.ErrKind == upstream.KindCanceled:
+		return outClientGone
+	case out.ErrKind == upstream.KindClient:
+		return outClientError
+	}
+	return outUpstreamError
+}
+
+func (s *server) chat(w http.ResponseWriter, r *http.Request) string {
 	if s.deps.Auth == nil {
 		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "authentication is not configured")
-		return
+		return outUnavailable
 	}
 	tenant, err := s.deps.Auth.Tenant(r.Context(), r.Header.Get("Authorization"))
 	switch {
 	case errors.Is(err, auth.ErrUnauthorized):
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
-		return
+		return outUnauthorized
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "could not verify the API key")
-		return
+		return outUnavailable
 	}
 	r = r.WithContext(context.WithValue(r.Context(), tenantCtxKey{}, tenant))
 
@@ -149,18 +188,24 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case err != nil:
 			if r.Context().Err() != nil {
-				return // client went away; nothing to write
+				return outClientGone // client went away; nothing to write
 			}
+			s.deps.Metrics.LimiterDecision("unavailable")
 			writeError(w, http.StatusServiceUnavailable, "limiter_unavailable", "rate limiter is unavailable")
-			return
+			return outUnavailable
 		case !dec.Allowed:
+			s.deps.Metrics.LimiterDecision("denied")
 			secs := int(math.Ceil(dec.RetryAfter.Seconds()))
 			if secs < 1 {
 				secs = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
-			return
+			return outRateLimited
+		case dec.Degraded:
+			s.deps.Metrics.LimiterDecision("degraded_allowed")
+		default:
+			s.deps.Metrics.LimiterDecision("allowed")
 		}
 	}
 
@@ -168,39 +213,47 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	var req upstream.ChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "request body must be valid chat completion JSON")
-		return
+		return outClientError
 	}
 	if req.Model == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "model is required")
-		return
+		return outClientError
 	}
 	if len(req.Messages) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "messages must not be empty")
-		return
+		return outClientError
 	}
 
 	if s.deps.Budget == nil {
-		s.serve(w, r, req)
-		return
+		return outcomeOf(s.serve(w, r, req))
 	}
-	s.serveBudgeted(w, r, req, tenant.ID)
+	return s.serveBudgeted(w, r, req, tenant.ID)
 }
 
+// serve runs the proxy, counting the request as an active stream meanwhile.
 func (s *server) serve(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest, opts ...proxy.ServeOption) proxy.Outcome {
+	s.deps.Metrics.ActiveStreamStart()
+	defer s.deps.Metrics.ActiveStreamEnd()
+	var out proxy.Outcome
 	if req.Stream {
-		return s.serveStream(w, r, req, opts...)
+		out = s.serveStream(w, r, req, opts...)
+	} else {
+		out = s.serveBuffered(w, r, req, opts...)
 	}
-	return s.serveBuffered(w, r, req, opts...)
+	if errors.Is(out.Err, stream.ErrSlowClient) {
+		s.deps.Metrics.SlowClientDisconnect()
+	}
+	return out
 }
 
 // serveBudgeted bounds max_tokens, reserves the request's maximum cost on the
 // most expensive candidate deployment, serves it, then settles what it
 // actually cost or releases the hold if nothing was produced.
-func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest, tenantID string) {
+func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstream.ChatRequest, tenantID string) string {
 	cands := s.deps.Router.Candidates(req.Model)
 	if len(cands) == 0 {
 		writeError(w, http.StatusBadRequest, "model_not_found", "no deployment serves the requested model")
-		return
+		return outClientError
 	}
 	inputTokens := budget.EstimateInputTokens(req.Messages)
 	maxTokens := math.MaxInt
@@ -218,11 +271,11 @@ func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstr
 	}
 	if tooLong {
 		writeError(w, http.StatusBadRequest, "prompt_too_long", "the prompt does not fit the model context")
-		return
+		return outClientError
 	}
 	if badMax {
 		writeError(w, http.StatusBadRequest, "invalid_max_tokens", "max_tokens must be a positive integer")
-		return
+		return outClientError
 	}
 	// Every deployment gets the smallest bound, so none can produce more than
 	// was reserved.
@@ -242,21 +295,26 @@ func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstr
 	switch {
 	case errors.As(err, &dup):
 		writeDuplicate(w, dup.Existing)
-		return
+		return outDuplicate
 	case errors.Is(err, budget.ErrInsufficient):
 		writeError(w, http.StatusPaymentRequired, "budget_exceeded", "the tenant budget cannot cover this request")
-		return
+		return outBudgetExceed
 	case err != nil:
 		if r.Context().Err() != nil {
-			return // client went away
+			return outClientGone // client went away
 		}
 		writeError(w, http.StatusServiceUnavailable, "budget_unavailable", "budget store is unavailable")
-		return
+		return outUnavailable
 	}
+	s.deps.Metrics.Budget("reserved", amount)
 
 	// A restart or continuation grows this request's reservation first.
 	extend := proxy.WithExtend(func(ctx context.Context, extra int64) error {
-		return s.deps.Budget.Extend(ctx, res, extra)
+		if err := s.deps.Budget.Extend(ctx, res, extra); err != nil {
+			return err
+		}
+		s.deps.Metrics.Budget("reserved", extra)
+		return nil
 	})
 	out := s.serve(w, r, req, extend)
 
@@ -266,12 +324,17 @@ func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstr
 	if !produced {
 		if err := s.deps.Budget.Release(ctx, res); err != nil {
 			slog.Error("budget release failed", "request_id", res.RequestID, "tenant", tenantID, "err", err)
+		} else {
+			s.deps.Metrics.Budget("released", res.Amount)
 		}
-		return
+		return outcomeOf(out)
 	}
-	if _, err := s.deps.Budget.Settle(ctx, res, actual, providers); err != nil {
+	if settled, err := s.deps.Budget.Settle(ctx, res, actual, providers); err != nil {
 		slog.Error("budget settle failed", "request_id", res.RequestID, "tenant", tenantID, "err", err)
+	} else {
+		s.deps.Metrics.Budget("settled", settled)
 	}
+	return outcomeOf(out)
 }
 
 // settlement sums what every attempt that received upstream data cost on its

@@ -13,6 +13,7 @@ import (
 	"github.com/tarang802/llm-gateway/internal/breaker"
 	"github.com/tarang802/llm-gateway/internal/budget"
 	"github.com/tarang802/llm-gateway/internal/config"
+	"github.com/tarang802/llm-gateway/internal/metrics"
 	"github.com/tarang802/llm-gateway/internal/retry"
 	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/stream"
@@ -24,6 +25,8 @@ type Deps struct {
 	Client *upstream.Client
 	Router *router.Router
 	Retry  *retry.Budget // nil disables retries, restarts and continuations
+	// Metrics records retries and time to first token; nil records nothing.
+	Metrics *metrics.Metrics
 }
 
 // Options tunes the proxy.
@@ -187,9 +190,14 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 		case actContinue:
 			cur, continuing, failover = continuationRequest(req, out.OutputText, content), true, true
 		}
-		if p.deps.Retry == nil || out.Attempts >= maxAttempts || !p.deps.Retry.TryRetry() {
+		if p.deps.Retry == nil || out.Attempts >= maxAttempts {
 			return out
 		}
+		if !p.deps.Retry.TryRetry() {
+			p.deps.Metrics.RetryDenied()
+			return out
+		}
+		p.deps.Metrics.Retry()
 		t := time.NewTimer(p.backoff(retryIdx))
 		select {
 		case <-ctx.Done():
@@ -233,7 +241,9 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 		outcome, retryAfter = verdict(out.ErrKind, err)
 		return attemptResult{retryable: out.ErrKind != upstream.KindClient && out.ErrKind != upstream.KindCanceled}
 	}
-	p.deps.Router.ObserveTTFT(d.Name, time.Since(start))
+	ttft := time.Since(start)
+	p.deps.Router.ObserveTTFT(d.Name, ttft)
+	p.deps.Metrics.TTFT(ttft)
 	defer st.Close()
 
 	rs := newRecvSource(st)

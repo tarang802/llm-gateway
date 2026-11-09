@@ -11,6 +11,7 @@ import (
 
 	"github.com/tarang802/llm-gateway/internal/budget"
 	"github.com/tarang802/llm-gateway/internal/ledger"
+	"github.com/tarang802/llm-gateway/internal/metrics"
 )
 
 // lockKey is the Postgres advisory lock that lets one reconciler instance run
@@ -24,7 +25,11 @@ type Reconciler struct {
 	every time.Duration
 	now   func() time.Time
 	log   *slog.Logger
+	met   *metrics.Metrics
 }
+
+// SetMetrics makes the reconciler count expired micro-USD; nil disables it.
+func (r *Reconciler) SetMetrics(m *metrics.Metrics) { r.met = m }
 
 // New returns a Reconciler that Run drives every `every`. now supplies the
 // clock used to decide which reservations are stale.
@@ -70,6 +75,7 @@ func (r *Reconciler) RunOnce(ctx context.Context) (int, error) {
 		for _, row := range rows {
 			total += row.Reserved
 		}
+		r.met.Budget("expired", total)
 		r.log.Info("reconciler: expired stale reservations", "count", len(rows), "micro_usd", total)
 	}
 	if err := r.mgr.EnsureLoaded(ctx); err != nil {

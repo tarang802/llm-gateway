@@ -3,12 +3,15 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/budget"
 	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/limiter"
+	"github.com/tarang802/llm-gateway/internal/metrics"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/router"
 )
@@ -35,6 +38,12 @@ type Deps struct {
 	Router       *router.Router
 	AdminToken   string        // bearer token for /admin; empty disables it
 	WriteTimeout time.Duration // per-chunk client write deadline
+	// Health checks the dependencies /healthz reports; nil answers a plain ok.
+	Health *HealthChecks
+	// Metrics records request-level metrics; nil records nothing.
+	Metrics *metrics.Metrics
+	// MetricsHandler serves GET /metrics; nil leaves the route unregistered.
+	MetricsHandler http.Handler
 }
 
 type server struct {
@@ -48,10 +57,53 @@ func NewServer(deps Deps) http.Handler {
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /admin/deployments", s.handleAdminDeployments)
+	if deps.MetricsHandler != nil {
+		mux.Handle("GET /metrics", deps.MetricsHandler)
+	}
 	return mux
 }
 
+// HealthChecks probe the stores the gateway depends on. A nil check counts
+// as healthy.
+type HealthChecks struct {
+	Redis    func(ctx context.Context) error
+	Postgres func(ctx context.Context) error
+}
+
+// healthTimeout bounds each dependency check.
+const healthTimeout = time.Second
+
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"status":"ok"}`))
+	h := s.deps.Health
+	if h == nil {
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+	}
+	var redisErr, pgErr error
+	var wg sync.WaitGroup
+	check := func(f func(context.Context) error, out *error) {
+		defer wg.Done()
+		if f == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
+		defer cancel()
+		*out = f(ctx)
+	}
+	wg.Add(2)
+	go check(h.Redis, &redisErr)
+	go check(h.Postgres, &pgErr)
+	wg.Wait()
+
+	status := func(err error) string {
+		if err != nil {
+			return "down"
+		}
+		return "ok"
+	}
+	if redisErr != nil || pgErr != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	_, _ = fmt.Fprintf(w, `{"redis":%q,"postgres":%q}`, status(redisErr), status(pgErr))
 }

@@ -14,6 +14,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 	"github.com/tarang802/llm-gateway/internal/api"
 	"github.com/tarang802/llm-gateway/internal/auth"
@@ -22,6 +25,7 @@ import (
 	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/limiter"
+	"github.com/tarang802/llm-gateway/internal/metrics"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/reconciler"
 	"github.com/tarang802/llm-gateway/internal/retry"
@@ -70,8 +74,13 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	lim := limiter.New(rdb, mode, settings.Instances)
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	met := metrics.New(reg)
+	met.InitLimiter(settings.LimiterMode)
 	authn := auth.New(store, 30*time.Second, time.Now)
 	budgets := budget.NewManager(store, rdb, settings.ReservationTTL, settings.Reservation)
+	met.ObserveOverReserve(budgets.OverReserveCount)
 	lctx, lcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := budgets.EnsureLoaded(lctx); err != nil {
 		// Not fatal: reservations fail closed (503) and retry the rebuild
@@ -97,16 +106,25 @@ func run(log *slog.Logger) error {
 		overrides[model] = proxy.Strategy(st) // validated by config.FromEnv
 	}
 	p := proxy.New(proxy.Deps{
-		Client: client,
-		Router: rt,
-		Retry:  retry.NewBudget(settings.RetryRatio, settings.RetryFloor, 10*time.Second, time.Now),
+		Client:  client,
+		Router:  rt,
+		Retry:   retry.NewBudget(settings.RetryRatio, settings.RetryFloor, 10*time.Second, time.Now),
+		Metrics: met,
 	}, proxy.Options{
 		ChanSize:  settings.ChanSize,
 		Strategy:  proxy.Strategy(settings.Strategy),
 		Overrides: overrides,
 		HoldBackN: settings.HoldBackN,
 	})
-	handler := api.NewServer(api.Deps{Auth: authn, Limiter: lim, Budget: budgets, Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
+	met.ObserveBreakers(rt.Snapshot)
+	handler := api.NewServer(api.Deps{Auth: authn, Limiter: lim, Budget: budgets, Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout,
+		Health: &api.HealthChecks{
+			Redis:    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
+			Postgres: func(ctx context.Context) error { return store.Pool().Ping(ctx) },
+		},
+		Metrics:        met,
+		MetricsHandler: promhttp.HandlerFor(reg, promhttp.HandlerOpts{}),
+	})
 
 	srv := &http.Server{
 		Addr:              settings.ListenAddr,
@@ -121,7 +139,9 @@ func run(log *slog.Logger) error {
 	rdone := make(chan struct{})
 	go func() {
 		defer close(rdone)
-		reconciler.New(store, budgets, 30*time.Second, time.Now).Run(rctx)
+		rec := reconciler.New(store, budgets, 30*time.Second, time.Now)
+		rec.SetMetrics(met)
+		rec.Run(rctx)
 	}()
 	defer func() { rcancel(); <-rdone }()
 
