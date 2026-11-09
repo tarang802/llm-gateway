@@ -5,7 +5,6 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -49,7 +48,7 @@ func TestRetriesWithinBudget(t *testing.T) {
 		Router: rt,
 		Retry:  budget,
 	}, proxy.Options{ChanSize: 64})
-	gw := httptest.NewServer(api.NewServer(api.Deps{Proxy: p, Router: rt, WriteTimeout: 5 * time.Second}))
+	gw := httptest.NewServer(api.NewServer(api.Deps{Proxy: p, Router: rt, WriteTimeout: 5 * time.Second, Auth: stubAuth{}}))
 	t.Cleanup(gw.Close)
 
 	check := func(when string) (int, int) {
@@ -84,8 +83,7 @@ func TestRetriesWithinBudget(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for next.Add(1) <= requests {
-				resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
-					strings.NewReader(streamBody))
+				resp, err := postKey(gw.URL, streamBody)
 				if err != nil {
 					t.Error(err)
 					return

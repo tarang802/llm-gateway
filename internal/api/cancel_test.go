@@ -1,7 +1,6 @@
 package api_test
 
 import (
-	"sync/atomic"
 	"bufio"
 	"context"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,7 +91,7 @@ func gatewayWrapped(t *testing.T, fp *fakeprovider.Provider, writeTimeout, upstr
 		Client: upstream.NewClient(&http.Client{}, upstreamTimeout, upstreamTimeout),
 		Router: rt,
 	}, proxy.Options{ChanSize: 64})
-	var h http.Handler = api.NewServer(api.Deps{Proxy: p, Router: rt, WriteTimeout: writeTimeout})
+	var h http.Handler = api.NewServer(api.Deps{Proxy: p, Router: rt, WriteTimeout: writeTimeout, Auth: stubAuth{}})
 	if wrap != nil {
 		h = wrap(h)
 	}
@@ -113,7 +113,7 @@ func dialStalled(t *testing.T, addr string, body string) *net.TCPConn {
 	}
 	tc := c.(*net.TCPConn)
 	_ = tc.SetReadBuffer(4096)
-	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: gw\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	req := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: gw\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n%s", testKey, len(body), body)
 	if _, err := tc.Write([]byte(req)); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestDisconnectCancelsUpstream(t *testing.T) {
 	fp := fakeprovider.New(fakeprovider.Options{TokensPerSec: 20})
 	gw := gatewayWith(t, fp, 5*time.Second, 2*time.Second)
 
-	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(bigBody(1000)))
+	resp, err := postKey(gw.URL, bigBody(1000))
 	if err != nil {
 		t.Fatal(err)
 	}

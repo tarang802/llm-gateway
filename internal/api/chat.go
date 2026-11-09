@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/tarang802/llm-gateway/internal/auth"
+	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/sse"
@@ -106,7 +109,31 @@ func (b *bufferSink) Send(c upstream.Chunk) error {
 	return nil
 }
 
+type tenantCtxKey struct{}
+
+// TenantFrom returns the tenant the chat handler authenticated for ctx.
+func TenantFrom(ctx context.Context) (ledger.Tenant, bool) {
+	t, ok := ctx.Value(tenantCtxKey{}).(ledger.Tenant)
+	return t, ok
+}
+
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Auth == nil {
+		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "authentication is not configured")
+		return
+	}
+	tenant, err := s.deps.Auth.Tenant(r.Context(), r.Header.Get("Authorization"))
+	switch {
+	case errors.Is(err, auth.ErrUnauthorized):
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
+		return
+	case err != nil:
+		writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "could not verify the API key")
+		return
+	}
+	r = r.WithContext(context.WithValue(r.Context(), tenantCtxKey{}, tenant))
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req upstream.ChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

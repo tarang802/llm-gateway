@@ -2,15 +2,21 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"time"
 
+	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/router"
 )
 
 // Deps are the API's collaborators.
 type Deps struct {
+	// Auth resolves the Authorization header of a chat request to a tenant.
+	Auth interface {
+		Tenant(ctx context.Context, authorizationHeader string) (ledger.Tenant, error)
+	}
 	Proxy        *proxy.Proxy
 	Router       *router.Router
 	AdminToken   string        // bearer token for /admin; empty disables it

@@ -2,7 +2,9 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -13,9 +15,11 @@ import (
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/api"
+	"github.com/tarang802/llm-gateway/internal/auth"
 	"github.com/tarang802/llm-gateway/internal/breaker"
 	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/fakeprovider"
+	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/sse"
@@ -42,7 +46,7 @@ func newRoutedGateway(t *testing.T, ds []config.Deployment, adminToken string) *
 		Router: rt,
 	}, proxy.Options{ChanSize: 64})
 	gw := httptest.NewServer(api.NewServer(api.Deps{
-		Proxy: p, Router: rt, AdminToken: adminToken, WriteTimeout: 5 * time.Second,
+		Proxy: p, Router: rt, AdminToken: adminToken, WriteTimeout: 5 * time.Second, Auth: stubAuth{},
 	}))
 	t.Cleanup(gw.Close)
 	return gw
@@ -52,9 +56,39 @@ func newGateway(t *testing.T, fp fakeprovider.Options) *httptest.Server {
 	return newGatewayFor(t, fakeprovider.New(fp))
 }
 
+const testKey = "sk-test"
+
+// stubAuth accepts the fixed testKey and rejects everything else.
+type stubAuth struct{}
+
+func (stubAuth) Tenant(_ context.Context, header string) (ledger.Tenant, error) {
+	if header == "Bearer "+testKey {
+		return ledger.Tenant{ID: "t1", BudgetMicroUSD: 1 << 40, RPMLimit: 1000}, nil
+	}
+	return ledger.Tenant{}, auth.ErrUnauthorized
+}
+
+// postAuth posts body with the given Authorization header ("" sends none).
+func postAuth(url, body, authz string) (*http.Response, error) {
+	req, err := http.NewRequest("POST", url+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if authz != "" {
+		req.Header.Set("Authorization", authz)
+	}
+	return http.DefaultClient.Do(req)
+}
+
+// postKey posts body with the valid test key.
+func postKey(url, body string) (*http.Response, error) {
+	return postAuth(url, body, "Bearer "+testKey)
+}
+
 func post(t *testing.T, gw *httptest.Server, body string) *http.Response {
 	t.Helper()
-	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	resp, err := postKey(gw.URL, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +298,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 	gw := newGatewayFor(t, up)
 
 	body := `{"model":"gpt-small","stream":true,"max_tokens":100000,"messages":[{"role":"user","content":"hi"}]}`
-	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	resp, err := postKey(gw.URL, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,4 +317,41 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("upstream never observed cancellation")
+}
+
+func TestChatRequiresKey(t *testing.T) {
+	gw := newGateway(t, fakeprovider.Options{})
+	for name, authz := range map[string]string{
+		"missing": "", "wrong": "Bearer nope", "no scheme": testKey, "empty": "Bearer ",
+	} {
+		resp, err := postAuth(gw.URL, streamBody, authz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != 401 || errType(t, resp) != "invalid_api_key" {
+			t.Fatalf("%s: status %d, want 401 invalid_api_key", name, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+}
+
+type failingAuth struct{}
+
+func (failingAuth) Tenant(context.Context, string) (ledger.Tenant, error) {
+	return ledger.Tenant{}, errors.New("db down")
+}
+
+func TestAuthBackendDown503(t *testing.T) {
+	rt := router.New(nil, func() *breaker.Breaker { return breaker.New(breaker.Config{}, time.Now) },
+		rand.New(rand.NewSource(1)), router.Weighted)
+	gw := httptest.NewServer(api.NewServer(api.Deps{Router: rt, Auth: failingAuth{}}))
+	t.Cleanup(gw.Close)
+	resp, err := postKey(gw.URL, streamBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 503 || errType(t, resp) != "auth_unavailable" {
+		t.Fatalf("status %d, want 503 auth_unavailable", resp.StatusCode)
+	}
 }

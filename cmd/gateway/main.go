@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand"
 	"net/http"
@@ -14,8 +15,10 @@ import (
 	"time"
 
 	"github.com/tarang802/llm-gateway/internal/api"
+	"github.com/tarang802/llm-gateway/internal/auth"
 	"github.com/tarang802/llm-gateway/internal/breaker"
 	"github.com/tarang802/llm-gateway/internal/config"
+	"github.com/tarang802/llm-gateway/internal/ledger"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/retry"
 	"github.com/tarang802/llm-gateway/internal/router"
@@ -40,6 +43,19 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
+	if settings.DatabaseURL == "" {
+		return errors.New("DATABASE_URL is required")
+	}
+	store, err := ledger.Open(context.Background(), settings.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("open ledger: %w", err)
+	}
+	defer store.Close()
+	if err := store.Migrate(context.Background()); err != nil {
+		return fmt.Errorf("migrate ledger: %w", err)
+	}
+	authn := auth.New(store, 30*time.Second, time.Now)
+
 	// No overall client timeout: streams are long-lived and bounded by the
 	// per-stream first-byte and idle timeouts instead.
 	client := upstream.NewClient(&http.Client{}, settings.FirstByteTimeout, settings.IdleTimeout)
@@ -54,7 +70,7 @@ func run(log *slog.Logger) error {
 		Router: rt,
 		Retry:  retry.NewBudget(settings.RetryRatio, settings.RetryFloor, 10*time.Second, time.Now),
 	}, proxy.Options{ChanSize: settings.ChanSize})
-	handler := api.NewServer(api.Deps{Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
+	handler := api.NewServer(api.Deps{Auth: authn, Proxy: p, Router: rt, AdminToken: settings.AdminToken, WriteTimeout: settings.WriteTimeout})
 
 	srv := &http.Server{
 		Addr:              settings.ListenAddr,
