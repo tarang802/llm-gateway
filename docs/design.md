@@ -290,8 +290,13 @@ duplicated output, extra time to first token, and extra cost.
 Runs every 30s (one instance wins a Postgres advisory lock). Rows with
 `status = reserved` and `expires_at < now()` become `expired`, settled at the full
 reserved amount (the conservative maximum, since actual usage is unknown). Reservation
-TTL defaults to the longest allowed request duration plus a margin. The reconciler also
-rebuilds Redis budget keys from the ledger when `budget:gen` is missing.
+TTL (`RESERVATION_TTL`, default 15m) should exceed the longest request plus a margin.
+A request that outlives it is not lost: its late settle (or release) moves the
+`expired` row to `settled` (or `released`) and refunds the unused part to Redis exactly
+as for a `reserved` row, which keeps Redis and the ledger equal because `expired` and
+`reserved` both count the full reservation. Late settles are counted
+(`gateway_budget_late_settle_total`). The reconciler also rebuilds Redis budget keys
+from the ledger when `budget:gen` is missing.
 
 ## Fake provider
 

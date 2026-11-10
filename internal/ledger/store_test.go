@@ -139,8 +139,30 @@ func TestExpireStale(t *testing.T) {
 	if err != nil || len(again) != 0 {
 		t.Fatalf("second pass = %+v, %v", again, err)
 	}
-	if _, err := s.Settle(ctx, stale.RequestID, 1, "x"); !errors.Is(err, ledger.ErrNotReserved) {
-		t.Fatalf("settle expired err = %v", err)
+	// A late settle corrects an expired row and reports that it was expired.
+	late, err := s.Settle(ctx, stale.RequestID, 1, "x")
+	if err != nil || late.Status != "settled" || *late.Settled != 1 || late.PrevStatus != "expired" {
+		t.Fatalf("late settle = %+v, %v", late, err)
+	}
+	if _, err := s.Settle(ctx, stale.RequestID, 2, "x"); !errors.Is(err, ledger.ErrNotReserved) {
+		t.Fatalf("second settle err = %v", err)
+	}
+	// A late release of an expired row frees it.
+	stale2 := row("acme", "", 30, now.Add(-time.Second))
+	if err := s.InsertReserved(ctx, stale2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ExpireStale(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	rel, err := s.Release(ctx, stale2.RequestID)
+	if err != nil || rel.Status != "released" || rel.PrevStatus != "expired" || rel.Reserved != 30 {
+		t.Fatalf("late release = %+v, %v", rel, err)
+	}
+	// A normal settle reports the reserved state it left.
+	ok, err := s.Settle(ctx, fresh.RequestID, 5, "x")
+	if err != nil || ok.PrevStatus != "reserved" {
+		t.Fatalf("settle = %+v, %v", ok, err)
 	}
 }
 

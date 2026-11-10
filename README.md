@@ -132,7 +132,7 @@ Everything else is an environment variable:
 | `WRITE_TIMEOUT` | `10s` | Per-chunk client write deadline; a client that does not drain within it is disconnected. |
 | `FIRST_BYTE_TIMEOUT` | `5s` | Upstream time to first byte before the attempt counts as failed. |
 | `IDLE_TIMEOUT` | `10s` | Upstream idle time between chunks before the attempt counts as failed. |
-| `RESERVATION_TTL` | `2m` | How long a budget reservation lives before the reconciler expires it (charging it in full). |
+| `RESERVATION_TTL` | `15m` | How long a budget reservation lives before the reconciler expires it (charging it in full until a late settle corrects it). |
 | `BUDGET_RESERVATION` | `true` | `false` switches to check-then-spend (no reservation). For experiments; tenants can overspend. |
 | `LIMITER_MODE` | `fail_closed` | Limiter behaviour while Redis is down: `fail_open`, `fail_closed` or `local_fraction`. |
 | `GATEWAY_INSTANCES` | `1` | Instance count used by `local_fraction` to split each tenant's limit. |
@@ -239,10 +239,12 @@ All numbers below come from the committed results files, produced by
   the ledger. Budget refunds are `INCRBY`, which is not idempotent: a client
   that re-sends a command whose reply was lost could apply a refund twice. The
   gateway builds its client with `MaxRetries: -1`; keep it that way.
-- **`RESERVATION_TTL` must exceed the longest request.** The reconciler expires
-  a reservation older than the TTL and charges it in full; a stream still
-  running at that point is settled against an expired row and its refund is
-  lost (the tenant is overcharged, never undercharged). Size it from
+- **`RESERVATION_TTL` should exceed the longest request.** The reconciler
+  expires a reservation older than the TTL and charges it in full. If the
+  stream was still running, its settle later corrects the expired row and
+  refunds the unused part, and `gateway_budget_late_settle_total` counts it;
+  the tenant is overcharged only in between, or for good if the gateway
+  crashed. A rising late-settle count means the TTL is too short: size it from
   `FIRST_BYTE_TIMEOUT`, the largest `max_tokens` and the slowest token rate.
 - **`/metrics` is unauthenticated.** It exposes request counts, budget totals
   and breaker states. Bind it to a private network or put it behind a proxy.

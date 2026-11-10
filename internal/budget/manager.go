@@ -81,6 +81,7 @@ type Manager struct {
 	log           *slog.Logger
 
 	overReserve atomic.Int64
+	lateSettle  atomic.Int64
 
 	// afterLedgerUpdate, when set, runs between a settle/release's ledger
 	// update and its Redis adjustment. Test hook.
@@ -119,6 +120,20 @@ func NewManager(store *ledger.Store, rdb *redis.Client, ttl time.Duration, reser
 // reservation (capped at the reservation). It should stay zero because
 // max_tokens is enforced upstream.
 func (m *Manager) OverReserveCount() int64 { return m.overReserve.Load() }
+
+// LateSettleCount is how many settles and releases found their reservation
+// already expired by the reconciler (the request outlived RESERVATION_TTL)
+// and corrected it. A steady rate means the TTL is too short.
+func (m *Manager) LateSettleCount() int64 { return m.lateSettle.Load() }
+
+func (m *Manager) noteLate(r *Reservation, row ledger.Row, op string) {
+	if row.PrevStatus != "expired" {
+		return
+	}
+	m.lateSettle.Add(1)
+	m.log.Warn("budget: request outlived its reservation TTL; corrected the expired row",
+		"op", op, "request_id", r.RequestID, "tenant", r.TenantID, "reserved", row.Reserved)
+}
 
 // Reserve writes a reserved ledger row and takes Amount from budget:{tenant}
 // in one Postgres transaction: the row commits only if Redis admitted it.
@@ -202,6 +217,7 @@ func (m *Manager) Settle(ctx context.Context, r *Reservation, actual int64, prov
 			return err
 		}
 		m.hookAfterLedgerUpdate()
+		m.noteLate(r, row, "settle")
 		delta := row.Reserved - settled // refund the unused part
 		if !m.reservationOn {
 			delta = -settled // nothing was held: charge now
@@ -223,6 +239,7 @@ func (m *Manager) Release(ctx context.Context, r *Reservation) error {
 			return err
 		}
 		m.hookAfterLedgerUpdate()
+		m.noteLate(r, row, "release")
 		if m.reservationOn {
 			m.adjust(ctx, r, row.Reserved)
 		}

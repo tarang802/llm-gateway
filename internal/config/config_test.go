@@ -86,6 +86,9 @@ func TestFromEnvDefaults(t *testing.T) {
 	if s.DatabaseURL != "" {
 		t.Fatalf("DatabaseURL default = %q, want empty (required at startup)", s.DatabaseURL)
 	}
+	if s.ReservationTTL != 15*time.Minute {
+		t.Fatalf("ReservationTTL default = %v, want 15m", s.ReservationTTL)
+	}
 	if s.Routing != "weighted" {
 		t.Fatalf("Routing default = %q, want weighted", s.Routing)
 	}

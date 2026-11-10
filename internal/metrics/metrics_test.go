@@ -124,3 +124,18 @@ budget_settle_over_reserve_total 3
 		t.Fatal(err)
 	}
 }
+
+func TestLateSettleCounterFunc(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := metrics.New(reg)
+	n := int64(2)
+	m.ObserveLateSettle(func() int64 { return n })
+	expect := `
+# HELP gateway_budget_late_settle_total Settles and releases that corrected a reservation the reconciler had already expired.
+# TYPE gateway_budget_late_settle_total counter
+gateway_budget_late_settle_total 2
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(expect), "gateway_budget_late_settle_total"); err != nil {
+		t.Fatal(err)
+	}
+}

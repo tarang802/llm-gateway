@@ -25,7 +25,8 @@ var migrationFS embed.FS
 var (
 	// ErrNotFound means no tenant matches the lookup.
 	ErrNotFound = errors.New("ledger: not found")
-	// ErrNotReserved means the row is missing or no longer in the reserved state.
+	// ErrNotReserved means the row is missing or already settled or released
+	// (Settle and Release also accept an expired row; AddReserved does not).
 	ErrNotReserved = errors.New("ledger: request is not in the reserved state")
 	// ErrDuplicateKey is what InsertReserved returns on a view (see On) when
 	// the (tenant, idempotency key) is taken. The surrounding transaction is
@@ -64,6 +65,9 @@ type Row struct {
 	Settled        *int64
 	CreatedAt      time.Time
 	ExpiresAt      time.Time
+	// PrevStatus is the status a Settle or Release moved the row from:
+	// "reserved", or "expired" for a late settle. Empty elsewhere.
+	PrevStatus string
 }
 
 // HashKey is the one place an API key becomes its stored form: sha256.
@@ -259,22 +263,32 @@ func (s *Store) AddReserved(ctx context.Context, id uuid.UUID, extra int64) (Row
 	return row, err
 }
 
+// transition ends a reservation that is reserved, or that the reconciler
+// already expired (a request that outlived its TTL). An expired row counts
+// its full reservation in Remaining, just as a reserved one does, so moving
+// it on keeps Redis and the ledger equal as long as the caller applies the
+// same refund it would for a reserved row.
 func (s *Store) transition(ctx context.Context, id uuid.UUID, set string, args ...any) (Row, error) {
-	row, err := scanRow(s.q.QueryRow(ctx,
-		`update ledger set `+set+`, settled_at = now() where request_id = $1 and status = 'reserved' returning `+rowCols,
-		append([]any{id}, args...)...))
+	var x Row
+	err := s.q.QueryRow(ctx,
+		`update ledger set `+set+`, settled_at = now()
+		 from (select request_id as rid, status as prev from ledger where request_id = $1 for update) p
+		 where request_id = p.rid and p.prev in ('reserved', 'expired')
+		 returning `+rowCols+`, p.prev`,
+		append([]any{id}, args...)...).Scan(&x.RequestID, &x.TenantID, &x.IdempotencyKey, &x.Provider,
+		&x.Status, &x.Reserved, &x.Settled, &x.CreatedAt, &x.ExpiresAt, &x.PrevStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Row{}, ErrNotReserved
 	}
-	return row, err
+	return x, err
 }
 
-// Settle records the final cost of a reserved request.
+// Settle records the final cost of a reserved (or expired) request.
 func (s *Store) Settle(ctx context.Context, id uuid.UUID, settled int64, provider string) (Row, error) {
 	return s.transition(ctx, id, `status = 'settled', settled_micro_usd = $2, provider = $3`, settled, provider)
 }
 
-// Release gives a reservation back without charging.
+// Release gives a reserved (or expired) reservation back without charging.
 func (s *Store) Release(ctx context.Context, id uuid.UUID) (Row, error) {
 	return s.transition(ctx, id, `status = 'released'`)
 }

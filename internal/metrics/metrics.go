@@ -180,6 +180,18 @@ func (m *Metrics) ObserveOverReserve(f func() int64) {
 	}, func() float64 { return float64(f()) }))
 }
 
+// ObserveLateSettle exports gateway_budget_late_settle_total from the budget
+// manager's own counter.
+func (m *Metrics) ObserveLateSettle(f func() int64) {
+	if m == nil {
+		return
+	}
+	m.reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "gateway_budget_late_settle_total",
+		Help: "Settles and releases that corrected a reservation the reconciler had already expired.",
+	}, func() float64 { return float64(f()) }))
+}
+
 var breakerDesc = prometheus.NewDesc("gateway_breaker_state",
 	"Circuit breaker state per deployment: 0 closed, 1 half_open, 2 open.", []string{"deployment"}, nil)
 

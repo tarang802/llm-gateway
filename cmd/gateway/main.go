@@ -118,6 +118,7 @@ func run(log *slog.Logger) error {
 	authn := auth.New(store, 30*time.Second, time.Now)
 	budgets := budget.NewManager(store, rdb, settings.ReservationTTL, settings.Reservation)
 	met.ObserveOverReserve(budgets.OverReserveCount)
+	met.ObserveLateSettle(budgets.LateSettleCount)
 	lctx, lcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := budgets.EnsureLoaded(lctx); err != nil {
 		// Not fatal: reservations fail closed (503) and retry the rebuild

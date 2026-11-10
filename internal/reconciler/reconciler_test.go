@@ -78,18 +78,53 @@ func TestCrashBetweenReserveAndSettle(t *testing.T) {
 		t.Fatalf("remaining=%d redis=%d, want both 700000", want, redisBudget(t, rdb, tn.ID))
 	}
 
-	// A late settle or release must change nothing.
-	if _, err := mgr.Settle(ctx, res, 100_000, "p"); !errors.Is(err, ledger.ErrNotReserved) {
-		t.Fatalf("late Settle err = %v, want ErrNotReserved", err)
+	// The gateway was only slow, not crashed: its late settle corrects the
+	// expired row and refunds the unused part, keeping Redis and the ledger
+	// equal.
+	settled, err := mgr.Settle(ctx, res, 100_000, "p")
+	if err != nil || settled != 100_000 {
+		t.Fatalf("late Settle = (%d, %v), want (100000, nil)", settled, err)
+	}
+	if r := rowOf(t, store, id); r.status != "settled" || r.settled != 100_000 {
+		t.Fatalf("row after late settle = %+v", r)
+	}
+	want = remaining(t, store, tn.ID)
+	if want != 900_000 || redisBudget(t, rdb, tn.ID) != want {
+		t.Fatalf("remaining=%d redis=%d, want both 900000", want, redisBudget(t, rdb, tn.ID))
+	}
+	if mgr.LateSettleCount() != 1 {
+		t.Fatalf("LateSettleCount = %d, want 1", mgr.LateSettleCount())
+	}
+	// Settling twice, or releasing a settled row, changes nothing.
+	if _, err := mgr.Settle(ctx, res, 50_000, "p"); !errors.Is(err, ledger.ErrNotReserved) {
+		t.Fatalf("second Settle err = %v, want ErrNotReserved", err)
 	}
 	if err := mgr.Release(ctx, res); !errors.Is(err, ledger.ErrNotReserved) {
-		t.Fatalf("late Release err = %v, want ErrNotReserved", err)
-	}
-	if r := rowOf(t, store, id); r.status != "expired" || r.settled != 300_000 {
-		t.Fatalf("row after late settle = %+v", r)
+		t.Fatalf("Release after settle err = %v, want ErrNotReserved", err)
 	}
 	if got := redisBudget(t, rdb, tn.ID); got != want || remaining(t, store, tn.ID) != want {
 		t.Fatalf("redis=%d, want %d unchanged", got, want)
+	}
+
+	// A late release of an expired reservation returns all of it.
+	res2, err := mgr.Reserve(ctx, budget.ReserveReq{RequestID: uuid.New(), TenantID: tn.ID, Amount: 200_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := rc.RunOnce(ctx); err != nil || n != 1 {
+		t.Fatalf("RunOnce = (%d, %v), want (1, nil)", n, err)
+	}
+	if got := remaining(t, store, tn.ID); got != 700_000 || redisBudget(t, rdb, tn.ID) != got {
+		t.Fatalf("after expiry remaining=%d redis=%d, want both 700000", got, redisBudget(t, rdb, tn.ID))
+	}
+	if err := mgr.Release(ctx, res2); err != nil {
+		t.Fatalf("late Release: %v", err)
+	}
+	if got := remaining(t, store, tn.ID); got != 900_000 || redisBudget(t, rdb, tn.ID) != got {
+		t.Fatalf("after late release remaining=%d redis=%d, want both 900000", got, redisBudget(t, rdb, tn.ID))
+	}
+	if mgr.LateSettleCount() != 2 {
+		t.Fatalf("LateSettleCount = %d, want 2", mgr.LateSettleCount())
 	}
 
 	// Nothing left to expire.

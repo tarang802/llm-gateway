@@ -213,7 +213,7 @@ func FromEnv() (Settings, error) {
 		WriteTimeout:     dur("WRITE_TIMEOUT", 10*time.Second),
 		FirstByteTimeout: dur("FIRST_BYTE_TIMEOUT", 5*time.Second),
 		IdleTimeout:      dur("IDLE_TIMEOUT", 10*time.Second),
-		ReservationTTL:   dur("RESERVATION_TTL", 2*time.Minute),
+		ReservationTTL:   dur("RESERVATION_TTL", 15*time.Minute),
 		LimiterMode:      str("LIMITER_MODE", "fail_closed"),
 		Reservation:      boolean("BUDGET_RESERVATION", true),
 		RetryRatio:       flt("RETRY_RATIO", 0.2),
