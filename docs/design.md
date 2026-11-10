@@ -186,6 +186,11 @@ Redis-down behaviour is an explicit mode:
 
 Instance count comes from configuration (`GATEWAY_INSTANCES`); there is no discovery.
 
+**Recovery.** Decisions made without Redis do not drain the Redis bucket, so it keeps
+refilling during an outage. In the first second after Redis returns it can admit up to
+one extra `burst` on top of the slack above, in every mode. For `fail_closed` that only
+returns capacity that went unused during the outage.
+
 ### 4. Budget
 
 Cost of a request on deployment `d`:
@@ -349,19 +354,6 @@ state per deployment, retries and retry-budget rejections, limiter admissions an
 rejections by mode, reserved / settled / released / expired micro-USD, active streams,
 slow-client disconnects. Optional OpenTelemetry spans with the GenAI semantic
 conventions pinned to one version in `go.mod` and noted in the README.
-
-## Milestones
-
-1. Fake provider and pass-through streaming endpoint. Test: chunks arrive intact and in order.
-2. Weighted routing and cooldown on 429. Test: traffic leaves a failing deployment.
-3. Redis Lua token bucket. Tests: burst, refill, concurrency.
-4. Budget reserve / settle / release and the reconciler. Test: concurrency, reservation on and off; crash between reserve and settle.
-5. Breaker half-open, retry budget, cancellation, slow-client policy.
-6. Failover strategies A–D and the comparison experiment.
-7. k6 scripts, Prometheus metrics, optional OpenTelemetry spans.
-
-Release: milestones 1–7 pass their tests; the strategy table and k6 scripts are in the
-repository.
 
 ## Risks
 

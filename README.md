@@ -85,8 +85,13 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 The response is OpenAI-style SSE ending in `data: [DONE]`. A failure after the
 stream has started ends with `event: error` and no `[DONE]`; a failure before
 it is a JSON error with 400 / 401 / 402 (budget) / 409 (idempotency key reused)
-/ 429 (rate limit) / 503 (no healthy deployment, or a store unavailable). Send
-`Idempotency-Key: <key>` to make a request chargeable at most once.
+/ 429 (rate limit) / 502 (the upstream failed before the first byte:
+`upstream_timeout`, `upstream_rate_limited`, `upstream_server_error`, ...) / 503
+(no healthy deployment, or a store unavailable). Upstream errors carry a fixed
+message; only a provider 4xx (`upstream_client_error`, 400) forwards the
+provider's own message, with anything key-like removed, capped at 256 bytes.
+Send `Idempotency-Key: <key>` (at most 255 bytes) to make a request chargeable
+at most once.
 
 `GET /healthz` reports Redis and Postgres reachability, `GET /metrics` serves
 Prometheus metrics, and `GET /admin/deployments` (with
@@ -141,6 +146,8 @@ Everything else is an environment variable:
 | `ROUTING` | `weighted` | `weighted` (random by weight) or `ewma` (lowest smoothed time to first token). |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | (empty) | OTLP/HTTP collector base URL, e.g. `http://127.0.0.1:4318` (`/v1/traces` is appended). Empty turns tracing off. |
 | `OTEL_SERVICE_NAME` | `llm-gateway` | `service.name` on exported spans. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | (empty) | Headers for the OTLP exporter, e.g. `authorization=Bearer <token>` for a hosted collector (read by the OpenTelemetry SDK). |
+| `OTEL_RESOURCE_ATTRIBUTES` | (empty) | Extra resource attributes on every span, e.g. `deployment.environment=prod` (read by the OpenTelemetry SDK). |
 
 The circuit breaker uses fixed defaults: opens at ≥50% failures over at least 5
 requests in a 10s window (or immediately on a 429), 10s cooldown doubling to a
@@ -249,7 +256,9 @@ All numbers below come from the committed results files, produced by
 - **`/metrics` is unauthenticated.** It exposes request counts, budget totals
   and breaker states. Bind it to a private network or put it behind a proxy.
 - **Budget changes to an existing tenant** made directly in Postgres reach
-  Redis only on the next rebuild (when `budget:gen` is missing).
+  Redis only on the next rebuild (when `budget:gen` is missing). To apply them
+  now, run `DEL budget:gen` in Redis: the next request rebuilds every tenant's
+  counter from the ledger.
 - **Tracing is optional.** With `OTEL_EXPORTER_OTLP_ENDPOINT` unset the tracer
   is the OpenTelemetry no-op and nothing is exported. With it set, spans are
   batched to that collector over OTLP/HTTP, and an incoming W3C `traceparent`
@@ -272,12 +281,15 @@ All numbers below come from the committed results files, produced by
 - No admin UI and no tenant management API; `cmd/gateway-admin` creates
   tenants.
 - No Redis-down cooldown: in `fail_open` / `local_fraction` every request
-  still tries Redis first (200 ms timeout) while it is down.
+  still tries Redis first while it is down. That try is bounded at 200 ms,
+  even on a Redis that accepts connections but never answers (the client
+  enforces context deadlines on the socket); a reservation gives its Redis
+  script 500 ms before it fails closed with 503.
 - Drift between Redis budget counters and the ledger after a Redis blip (a
   refund that failed after the ledger settled leaves Redis low, which refuses
-  money the tenant has) only heals on a rebuild.
-- OpenTelemetry spans are not implemented; observability is Prometheus
-  metrics and structured logs.
+  money the tenant has) only heals on a rebuild. To heal it by hand, run
+  `DEL budget:gen` in Redis; the next request rebuilds every counter from
+  Postgres.
 - A stream that ends without a usage chunk is settled at its input estimate
   plus the byte length of the text received. That is a safe upper bound but
   usually exceeds the token-based reservation, so it is capped at the
@@ -289,8 +301,12 @@ All numbers below come from the committed results files, produced by
 
 ```sh
 make test     # go test -race ./...
-make itest    # integration tests: needs `make up` and the env vars above,
+make itest    # go test -race -p 1 -tags integration ./...; needs `make up` and the env vars above,
               # plus TOXIPROXY_URL=http://127.0.0.1:8474 and TOXIPROXY_REDIS_ADDR=127.0.0.1:26379;
-              # run packages serially (-p 1), they share one Redis DB
+              # packages run serially (-p 1): they share one Redis DB
 make experiments
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
