@@ -2,7 +2,12 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -22,7 +27,46 @@ type Deployment struct {
 	PriceIn       int64  `yaml:"price_in"`  // micro-USD per 1,000 input tokens
 	PriceOut      int64  `yaml:"price_out"` // micro-USD per 1,000 output tokens
 	MaxContext    int    `yaml:"max_context"`
+	// APIKeyEnv names the environment variable holding the upstream API key.
+	// The key itself never appears in the YAML file.
+	APIKeyEnv string `yaml:"api_key_env"`
+	// APIKey is resolved from APIKeyEnv by Load and sent as a bearer token.
+	APIKey Secret `yaml:"-" json:"-"`
 }
+
+// Secret holds a credential. Every way of printing or serializing it (fmt,
+// slog, JSON, YAML) yields a redaction marker; Reveal returns the value.
+type Secret string
+
+const redacted = "[REDACTED]"
+
+// Reveal returns the secret value. Use it only where the value is sent.
+func (s Secret) Reveal() string { return string(s) }
+
+func (s Secret) mask() string {
+	if s == "" {
+		return ""
+	}
+	return redacted
+}
+
+// String implements fmt.Stringer.
+func (s Secret) String() string { return s.mask() }
+
+// GoString implements fmt.GoStringer.
+func (s Secret) GoString() string { return `"` + s.mask() + `"` }
+
+// LogValue implements slog.LogValuer.
+func (s Secret) LogValue() slog.Value { return slog.StringValue(s.mask()) }
+
+// MarshalJSON implements json.Marshaler.
+func (s Secret) MarshalJSON() ([]byte, error) { return json.Marshal(s.mask()) }
+
+// MarshalText implements encoding.TextMarshaler.
+func (s Secret) MarshalText() ([]byte, error) { return []byte(s.mask()), nil }
+
+// MarshalYAML implements yaml.Marshaler.
+func (s Secret) MarshalYAML() (any, error) { return s.mask(), nil }
 
 type file struct {
 	Deployments []Deployment `yaml:"deployments"`
@@ -35,7 +79,9 @@ func Load(path string) ([]Deployment, error) {
 		return nil, fmt.Errorf("read deployments: %w", err)
 	}
 	var f file
-	if err := yaml.Unmarshal(raw, &f); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true) // catch typos such as api_keyenv
+	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse deployments %s: %w", path, err)
 	}
 	seen := map[string]bool{}
@@ -65,6 +111,13 @@ func Load(path string) ([]Deployment, error) {
 		}
 		if d.UpstreamModel == "" {
 			d.UpstreamModel = d.Model
+		}
+		if d.APIKeyEnv != "" {
+			key := os.Getenv(d.APIKeyEnv)
+			if key == "" {
+				return nil, fmt.Errorf("deployment %q: api_key_env names %s, which is empty or unset", d.Name, d.APIKeyEnv)
+			}
+			d.APIKey = Secret(key)
 		}
 	}
 	return f.Deployments, nil

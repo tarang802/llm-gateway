@@ -96,8 +96,27 @@ for a two-deployment setup.
 
 ## Configuration
 
-Deployments come from the YAML file named by `DEPLOYMENTS`. Everything else is
-an environment variable:
+Deployments come from the YAML file named by `DEPLOYMENTS`. Each entry takes
+`name`, `adapter` (`openai`), `base_url`, `model` (the name clients ask for),
+`upstream_model` (defaults to `model`), `weight`, `price_in` / `price_out`
+(micro-USD per 1,000 tokens), `max_context` and, for providers that need a key,
+`api_key_env`: the name of an environment variable that holds the key. The key
+is read at startup and sent as `Authorization: Bearer <key>`; startup fails if
+the variable is named but empty. Keys never go in the YAML file, and they are
+redacted from logs, errors and `/admin/deployments`. Unknown fields are
+rejected, so a typo fails at startup.
+
+```yaml
+  - name: openai-mini
+    adapter: openai
+    base_url: https://api.openai.com
+    model: gpt-small
+    upstream_model: gpt-4o-mini
+    api_key_env: OPENAI_API_KEY
+    # ...
+```
+
+Everything else is an environment variable:
 
 | Variable | Default | Meaning |
 |---|---|---|

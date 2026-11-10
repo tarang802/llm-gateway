@@ -2,8 +2,10 @@ package api_test
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -145,5 +147,20 @@ func TestNoHealthyDeployment503(t *testing.T) {
 	resp := post(t, gw, streamBody)
 	if resp.StatusCode != 503 || errType(t, resp) != "no_healthy_deployment" {
 		t.Fatalf("status %d", resp.StatusCode)
+	}
+}
+
+func TestAdminDoesNotExposeAPIKey(t *testing.T) {
+	ds := twoDeployments(t, fakeprovider.New(fakeprovider.Options{}), fakeprovider.New(fakeprovider.Options{}))
+	ds[0].APIKeyEnv = "UPSTREAM_KEY_A"
+	ds[0].APIKey = config.Secret("sk-admin-leak-check-0123456789")
+	gw := newRoutedGateway(t, ds, "secret")
+	resp := adminGet(t, gw, "Bearer secret")
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "sk-admin-leak-check") {
+		t.Fatalf("admin output leaks the upstream key: %s", body)
 	}
 }

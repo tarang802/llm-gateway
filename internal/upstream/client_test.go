@@ -345,3 +345,32 @@ func TestClassifyContext(t *testing.T) {
 		t.Fatal("context errors should classify as canceled")
 	}
 }
+
+func TestAuthorizationHeader(t *testing.T) {
+	got := make(chan string, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Header.Get("Authorization")
+		fakeprovider.New(fakeprovider.Options{}).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	d := dep(srv.URL)
+	d.APIKey = config.Secret("sk-test-123")
+	s, err := newClient(2*time.Second, 2*time.Second).Stream(context.Background(), d, req(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if h := <-got; h != "Bearer sk-test-123" {
+		t.Fatalf("Authorization = %q, want Bearer sk-test-123", h)
+	}
+
+	s, err = newClient(2*time.Second, 2*time.Second).Stream(context.Background(), dep(srv.URL), req(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if h := <-got; h != "" {
+		t.Fatalf("Authorization = %q without a key, want none", h)
+	}
+}

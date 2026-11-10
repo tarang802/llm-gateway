@@ -1,11 +1,17 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestLoadValid(t *testing.T) {
@@ -136,5 +142,89 @@ func TestFromEnvFailoverOverrides(t *testing.T) {
 	s, err = FromEnv()
 	if err != nil || len(s.FailoverOverrides) != 0 {
 		t.Fatalf("empty: %v %v", s.FailoverOverrides, err)
+	}
+}
+
+func writeYAML(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "d.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+const keyedYAML = "deployments:\n  - name: a\n    adapter: openai\n    base_url: http://x\n    model: m\n    weight: 1\n" +
+	"    price_in: 1\n    price_out: 1\n    max_context: 100\n    api_key_env: TEST_UPSTREAM_KEY\n"
+
+func TestLoadResolvesAPIKeyEnv(t *testing.T) {
+	const secret = "sk-test-0123456789abcdef"
+	t.Setenv("TEST_UPSTREAM_KEY", secret)
+	ds, err := Load(writeYAML(t, keyedYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ds[0].APIKeyEnv != "TEST_UPSTREAM_KEY" {
+		t.Fatalf("APIKeyEnv = %q", ds[0].APIKeyEnv)
+	}
+	if ds[0].APIKey.Reveal() != secret {
+		t.Fatalf("APIKey not resolved from the environment")
+	}
+}
+
+func TestLoadRejectsEmptyAPIKeyEnv(t *testing.T) {
+	t.Setenv("TEST_UPSTREAM_KEY", "")
+	_, err := Load(writeYAML(t, keyedYAML))
+	if err == nil || !strings.Contains(err.Error(), "TEST_UPSTREAM_KEY") {
+		t.Fatalf("want error naming TEST_UPSTREAM_KEY, got %v", err)
+	}
+}
+
+func TestLoadWithoutAPIKeyEnv(t *testing.T) {
+	ds, err := Load("../../deployments.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ds[0].APIKey.Reveal() != "" {
+		t.Fatal("APIKey set without api_key_env")
+	}
+}
+
+func TestLoadIgnoresAPIKeyInYAML(t *testing.T) {
+	// The key itself must never come from the file, only from the env, and
+	// unknown keys (typos such as api_keyenv) are rejected.
+	p := writeYAML(t, strings.Replace(keyedYAML, "    api_key_env: TEST_UPSTREAM_KEY\n", "    api_key: sk-from-file\n", 1))
+	if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "api_key") {
+		t.Fatalf("want unknown-field error for api_key, got %v", err)
+	}
+}
+
+func TestAPIKeyNeverPrinted(t *testing.T) {
+	const secret = "sk-test-0123456789abcdef"
+	t.Setenv("TEST_UPSTREAM_KEY", secret)
+	ds, err := Load(writeYAML(t, keyedYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := ds[0]
+	js, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ym, err := yaml.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	slog.New(slog.NewTextHandler(&logBuf, nil)).Info("deployment", "d", d, "key", d.APIKey)
+	slog.New(slog.NewJSONHandler(&logBuf, nil)).Info("deployment", "d", d, "key", d.APIKey)
+	for name, s := range map[string]string{
+		"%v": fmt.Sprintf("%v", d), "%+v": fmt.Sprintf("%+v", d), "%#v": fmt.Sprintf("%#v", d),
+		"%s key": fmt.Sprintf("%s", d.APIKey), "json": string(js), "yaml": string(ym), "slog": logBuf.String(),
+		"error": fmt.Errorf("bad deployment %v", d).Error(),
+	} {
+		if strings.Contains(s, secret) {
+			t.Fatalf("%s leaks the API key: %s", name, s)
+		}
 	}
 }

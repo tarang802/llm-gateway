@@ -191,6 +191,9 @@ func (c *Client) Stream(ctx context.Context, d config.Deployment, req ChatReques
 	}
 	hreq.Header.Set("Content-Type", "application/json")
 	hreq.Header.Set("Accept", "text/event-stream")
+	if key := d.APIKey.Reveal(); key != "" {
+		hreq.Header.Set("Authorization", "Bearer "+key)
+	}
 
 	resp, err := c.hc.Do(hreq)
 	if err != nil {

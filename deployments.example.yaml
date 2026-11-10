@@ -8,6 +8,7 @@ deployments:
     price_in: 150
     price_out: 600
     max_context: 16000
+    # api_key_env: FAST_A_API_KEY  # env var holding the provider key, sent as a bearer token
   - name: fast-b
     adapter: openai
     base_url: http://localhost:9002
