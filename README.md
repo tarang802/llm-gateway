@@ -1,0 +1,258 @@
+# llm-gateway
+
+A Go gateway that exposes one OpenAI-style streaming endpoint
+(`POST /v1/chat/completions`) in front of several model deployments. It routes
+each request to a healthy deployment, enforces per-tenant rate limits and
+spending budgets, cancels the upstream call when the client goes away, and has
+defined, measured behaviour when a deployment fails after it has already
+streamed part of an answer. It exists because the usual approach (check the
+budget, then spend; retry on any error) overspends under concurrency and
+duplicates or garbles text when a provider dies mid-stream. Limiter, breaker,
+router, ledger and stream proxy are written by hand on `net/http`, Redis Lua
+scripts and Postgres; there is no gateway library underneath.
+
+## Architecture
+
+```
+client --SSE--> gateway
+                  |--> auth: API key -> tenant (sha256 lookup in Postgres, cached 30s)
+                  |--> limiter: token bucket per tenant (one Redis Lua script)
+                  |--> budget.reserve(max cost): ledger row in Postgres, then Redis Lua
+                  |--> router: weighted random among healthy deployments for the model
+                  |      '--> breaker (per deployment) --> upstream SSE stream
+                  |<-- chunks flow back through a bounded channel to the client writer
+                  |--> on upstream failure: retry (before first byte) or strategy A/B/C/D
+                  '--> on end or cancel: budget.settle(actual) -> ledger row updated
+
+reconciler (background): expires stale reservations, rebuilds Redis counters from Postgres
+```
+
+Postgres is the source of truth for money; Redis holds counters that are always
+rebuildable from it. All money is `int64` micro-USD. The full design is in
+[docs/design.md](docs/design.md).
+
+## Guarantees
+
+Each guarantee has one dedicated integration test (`-tags integration`, real
+Redis and Postgres).
+
+| # | Guarantee | Test |
+|---|-----------|------|
+| G1 | With reservation on, total settled spend never exceeds a tenant's budget, at any concurrency. | [`internal/api/budget_test.go`](internal/api/budget_test.go) `TestSpendNeverExceedsBudget` |
+| G2 | A client disconnect cancels the upstream call within a bounded time (200 ms in the test). | [`internal/api/cancel_test.go`](internal/api/cancel_test.go) `TestDisconnectCancelsUpstream` |
+| G3 | One idempotency key is charged at most once. | [`internal/api/budget_test.go`](internal/api/budget_test.go) `TestIdempotencyChargesOnce` |
+| G4 | Memory per stream stays bounded when the client reads slowly or not at all. | [`internal/api/cancel_test.go`](internal/api/cancel_test.go) `TestMemoryPerStreamBounded` |
+| G5 | Retries stay within the retry budget. | [`internal/api/retry_test.go`](internal/api/retry_test.go) `TestRetriesWithinBudget` |
+| G6 | Limiter admissions stay within the limit plus the slack documented for the chosen Redis-down mode. | [`internal/limiter/limiter_test.go`](internal/limiter/limiter_test.go) `TestRedisDownModes` (and `TestAgainstOracle` for accuracy with Redis up) |
+
+## Quick start
+
+Requires Go 1.22+ and Docker.
+
+```sh
+make up      # Redis 7 (no persistence), Postgres 16, Toxiproxy
+
+export DATABASE_URL='postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable'
+export REDIS_URL='redis://127.0.0.1:6379/0'
+
+# A fake OpenAI-style provider (numbered tokens, 50 tokens/s):
+go run ./cmd/fakeprovider -addr 127.0.0.1:9001 -tokens-per-sec 50 &
+
+# One deployment pointing at it:
+cat > deployments.yaml <<'EOF'
+deployments:
+  - name: fake-a
+    adapter: openai
+    base_url: http://127.0.0.1:9001
+    model: gpt-small
+    weight: 1
+    price_in: 150      # micro-USD per 1,000 input tokens
+    price_out: 600     # micro-USD per 1,000 output tokens
+    max_context: 16000
+EOF
+
+# A tenant with a $5 budget and 600 requests/minute; prints its API key once:
+KEY=$(go run ./cmd/gateway-admin create-tenant -id acme -budget 5000000 -rpm 600)
+
+ADMIN_TOKEN=change-me go run ./cmd/gateway &
+
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-small","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}'
+```
+
+The response is OpenAI-style SSE ending in `data: [DONE]`. A failure after the
+stream has started ends with `event: error` and no `[DONE]`; a failure before
+it is a JSON error with 400 / 401 / 402 (budget) / 409 (idempotency key reused)
+/ 429 (rate limit) / 503 (no healthy deployment, or a store unavailable). Send
+`Idempotency-Key: <key>` to make a request chargeable at most once.
+
+`GET /healthz` reports Redis and Postgres reachability, `GET /metrics` serves
+Prometheus metrics, and `GET /admin/deployments` (with
+`Authorization: Bearer $ADMIN_TOKEN`) shows each deployment's breaker state,
+weight and latency. See [`deployments.example.yaml`](deployments.example.yaml)
+for a two-deployment setup.
+
+## Configuration
+
+Deployments come from the YAML file named by `DEPLOYMENTS`. Everything else is
+an environment variable:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | (required) | Postgres connection string. Migrations run at startup. |
+| `REDIS_URL` | `redis://localhost:6379` | Redis for limiter buckets and budget counters. |
+| `DEPLOYMENTS` | `deployments.yaml` | Path of the deployments file. |
+| `GATEWAY_LISTEN` | `:8080` | Listen address. |
+| `ADMIN_TOKEN` | (empty) | Bearer token for `/admin/deployments`; empty disables the endpoint. |
+| `FAILOVER_STRATEGY` | `A` | Mid-stream failover strategy: `A`, `B`, `C` or `D` (see below). |
+| `FAILOVER_OVERRIDES` | (empty) | Per-model strategy, e.g. `gpt-small=C,gpt-big=D`. |
+| `HOLD_BACK_N` | `8` | Chunks strategy D holds back before the first flush. |
+| `STREAM_CHAN_SIZE` | `64` | Bounded channel between upstream reader and client writer, in chunks. |
+| `WRITE_TIMEOUT` | `10s` | Per-chunk client write deadline; a client that does not drain within it is disconnected. |
+| `FIRST_BYTE_TIMEOUT` | `5s` | Upstream time to first byte before the attempt counts as failed. |
+| `IDLE_TIMEOUT` | `10s` | Upstream idle time between chunks before the attempt counts as failed. |
+| `RESERVATION_TTL` | `2m` | How long a budget reservation lives before the reconciler expires it (charging it in full). |
+| `BUDGET_RESERVATION` | `true` | `false` switches to check-then-spend (no reservation). For experiments; tenants can overspend. |
+| `LIMITER_MODE` | `fail_closed` | Limiter behaviour while Redis is down: `fail_open`, `fail_closed` or `local_fraction`. |
+| `GATEWAY_INSTANCES` | `1` | Instance count used by `local_fraction` to split each tenant's limit. |
+| `RETRY_RATIO` | `0.2` | Retries in a 10s window may not exceed this fraction of first attempts… |
+| `RETRY_FLOOR` | `3` | …plus this many per second. |
+| `ROUTING` | `weighted` | `weighted` (random by weight) or `ewma` (lowest smoothed time to first token). |
+
+The circuit breaker uses fixed defaults: opens at ≥50% failures over at least 5
+requests in a 10s window (or immediately on a 429), 10s cooldown doubling to a
+2 minute cap, 3 half-open probes. Retry backoff is full jitter, base 50 ms, cap
+1 s.
+
+## Failover strategies
+
+Failures before the upstream sends anything are ordinary retries on another
+deployment (under the retry budget) whatever the strategy. The strategies
+decide what happens once an upstream stream has opened and then fails.
+
+**A — error frame.** Send `event: error` and close. The client keeps what it
+has and knows it is incomplete. Nothing is retried after the first byte.
+
+**B — restart if nothing flushed.** Like A, but if the upstream failed before
+anything was flushed to the client (the writer can lag the reader), restart
+the request on a fallback deployment. In practice the window is tiny, so B
+behaves like A.
+
+**C — continuation splice.** Call a fallback with the original messages plus
+the text already sent as an assistant prefix, and splice its stream on. Overlap
+is removed by finding the longest suffix of the sent text that is a prefix of
+the continuation, bounded to 200 bytes. The reservation is extended for the
+continuation first; if that is refused, C behaves as A.
+
+**D — hold back N chunks.** Buffer the first N chunks (default 8) before
+flushing anything. A failure inside that window restarts silently on a
+fallback; after it, behave as A. Costs time to first token on every request.
+
+Measured with the primary dropping its connection after k tokens and a healthy
+fallback ([full results](experiments/results/strategies.md)):
+
+Fake provider: 20 ms to first token, 200 tokens/s, `max_tokens` 24, 400 requests per row, 20 concurrent clients; prices 1000/4000 µ$ per 1k tokens in/out (the no-fault request costs 100 µ$). k is the token after which the primary drops the connection (— is no fault). *success*: `[DONE]` and no error frame; *garbled*: the client text is not exactly `tok0001 … tokNNNN`; *duplicated*: a token number appears twice; *complete*: all 24 tokens arrived. Extra TTFT (median) and extra cost (mean, from the ledger) are against strategy A with no fault. TTFT differences of a few milliseconds are noise.
+
+| k | strategy | fallback | success % | garbled % | duplicated % | complete % | extra TTFT ms | extra cost µ$ | n |
+|---|---|---|---|---|---|---|---|---|---|
+| — | A | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | 0.0 | 0.0 | 400 |
+| — | B | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | -2.0 | 0.0 | 400 |
+| — | C | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | -0.6 | 0.0 | 400 |
+| — | D | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | 34.5 | 0.0 | 400 |
+| 2 | A | continues cleanly | 0.0 | 0.0 | 0.0 | 0.0 | 0.8 | -15.0 | 400 |
+| 2 | B | continues cleanly | 0.0 | 0.0 | 0.0 | 0.0 | -0.0 | -15.0 | 400 |
+| 2 | C | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | -0.6 | 81.1 | 400 |
+| 2 | D | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | 94.3 | 85.0 | 400 |
+| 2 | C | repeats last 2 tokens | 100.0 | 0.0 | 0.0 | 0.2 | -2.0 | 81.0 | 400 |
+| 2 | C | restates from tok0001 | 100.0 | 0.0 | 0.0 | 0.0 | -2.3 | 81.0 | 400 |
+| 6 | A | continues cleanly | 0.0 | 0.0 | 0.0 | 0.0 | 3.7 | 17.0 | 400 |
+| 6 | B | continues cleanly | 0.0 | 0.0 | 0.0 | 0.0 | 1.2 | 17.0 | 400 |
+| 6 | C | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | -1.4 | 165.8 | 400 |
+| 6 | D | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | 114.5 | 134.0 | 400 |
+| 6 | C | repeats last 2 tokens | 100.0 | 0.0 | 0.0 | 0.0 | -2.8 | 166.0 | 400 |
+| 6 | C | restates from tok0001 | 100.0 | 0.0 | 0.0 | 0.0 | -2.6 | 166.0 | 400 |
+| 12 | A | continues cleanly | 0.0 | 0.0 | 0.0 | 0.0 | -2.0 | 17.0 | 400 |
+| 12 | B | continues cleanly | 0.0 | 0.0 | 0.0 | 0.0 | 0.5 | 17.0 | 400 |
+| 12 | C | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | -2.9 | 190.0 | 400 |
+| 12 | D | continues cleanly | 0.0 | 0.0 | 0.0 | 0.0 | 39.5 | 17.0 | 400 |
+| 12 | C | repeats last 2 tokens | 100.0 | 0.0 | 0.0 | 0.0 | -3.1 | 190.0 | 400 |
+| 12 | C | restates from tok0001 | 100.0 | 0.0 | 0.0 | 0.0 | -2.5 | 190.0 | 400 |
+
+Past the 200-byte splice bound (`max_tokens` 64, drop after 30 tokens = 240 bytes sent), against a no-fault baseline at the same length:
+
+| k | strategy | fallback | success % | garbled % | duplicated % | complete % | extra TTFT ms | extra cost µ$ | n |
+|---|---|---|---|---|---|---|---|---|---|
+| 30 | C | continues cleanly | 100.0 | 0.0 | 0.0 | 100.0 | -5.6 | 422.0 | 400 |
+| 30 | C | repeats last 2 tokens | 100.0 | 0.0 | 0.0 | 0.0 | -5.4 | 422.0 | 400 |
+| 30 | C | restates from tok0001 | 100.0 | 100.0 | 100.0 | 0.0 | -6.1 | 422.0 | 400 |
+
+What this shows:
+
+- **A and B** end every faulted stream with an error frame (0% success, nothing garbled). B never differed from A: the client writer kept up with the reader, so nothing was ever "received but not yet flushed".
+- **D** hides a failure inside its hold-back window (k = 2, 6: 100% success) at the price of about 35 ms extra TTFT on *every* request and about 95–115 ms when it restarts. A failure after the window (k = 12) is an error frame, as with A.
+- **C** completes every stream with a clean fallback, at no TTFT cost, but costs the most: the fallback is charged the original prompt plus the whole sent prefix as input, and the dropped attempt is charged at the byte length of its text (no usage chunk arrived).
+- **C with a fallback that overlaps** (re-emits the last 2 tokens) is never garbled: the splice removes the overlap. But the answer comes back **2 tokens short** (0% complete): the continuation's `max_tokens` is the original minus what was flushed, and the repeated tokens count against it.
+- **C with a fallback that restates from the start** is clean while the sent text fits the 200-byte splice bound (the whole restatement is recognised as overlap and cut) but short by the length of the prefix. **Past the bound it duplicates on every request** (100% garbled and duplicated): the splice cannot see the overlap and the client receives the answer twice. Strategy C is only as good as the fallback's willingness to continue rather than restate.
+
+## Experiment results
+
+All numbers below come from the committed results files, produced by
+`make experiments` on one Windows 11 laptop (Intel i7-13620H, 16 threads, Go
+1.27); the method for each is in [experiments/README.md](experiments/README.md).
+
+- **Budget overshoot** ([overshoot.md](experiments/results/overshoot.md)). Budget 30,000 µ$, clients sending until their first 402, 3 trials per cell. With reservation on, Σ settled was 29,694 µ$ at every concurrency from 1 to 500: zero overshoot. With reservation off (check-then-spend) the overshoot was 1.9% at concurrency 1, 10% at 10, 49% at 50 and 136% at 200 (worst trial 45,852 µ$ over). At 500 it fell back to 25%: admissions queue on the Postgres connection pool (32 connections here), so early requests settle and turn the budget negative while later ones are still waiting for a connection. Overshoot without reservation depends on such incidental timing; with reservation it is zero by construction (G1).
+- **Limiter accuracy** ([limiter.md](experiments/results/limiter.md)). With Redis up the Lua bucket matched an exact oracle exactly (129 of 275 admitted, oracle 129). During a 5 s outage at 2.5× the limit: `fail_open` admitted 75 more than the oracle, `fail_closed` none (126 requests got 503), `local_fraction` with two instances 17 more (even traffic) and 9 more (80/20 traffic), inside its documented bound of 20. In every mode Redis's bucket refills while unused, so the first second after recovery admits one extra full burst (+20 here) that the documented slack does not mention.
+- **Fallback** ([fallback.md](experiments/results/fallback.md)). 503s before the first byte at rate p on each of two deployments, 100 requests/s. At p = 10% and 20% the fallback lifts success from 90% / 79% to 99% / 96%, matching 1 − p². At p ≥ 30% the default breakers do more harm than good: they trip on early noise (5 requests at ≥ 50% failures), half-open recovery needs 3 of 3 probes to succeed, and success collapses to about 1% with ~98% of requests answered `no_healthy_deployment`. With breakers that never open, success follows the retry budget (85% / 75% / 61% at p = 30 / 40 / 50%), as the 20% retry ratio predicts.
+- **Little's Law** ([littles.md](experiments/results/littles.md)). Mean `gateway_active_streams` over λ × W(client) was 0.94, 0.95 and 0.91 at 50, 200 and 500 requests/s: the gauge agrees with throughput × latency within the time spent outside its bracket (auth, limiter and reservation happen before it starts counting).
+- **Added latency** ([latency.md](experiments/results/latency.md), Go driver, 50 concurrent streams). The streaming path itself (proxy, router, SSE, no Redis/Postgres) adds 1.5 ms at p50 and 5 ms at p95 to time to first token. The full gateway adds 34 ms at p50 and 104 ms at p95 in the committed run, almost all of it the budget reservation's Postgres transaction before the upstream call; across six runs on this machine that p50 ranged from 13 to 50 ms while the proxy-only figure stayed at 1.2–1.6 ms. Postgres here runs in Docker Desktop's VM; on a host with fast commits expect the low end. The k6 run ([latency-k6.md](experiments/results/latency-k6.md)) shows the same pattern with the container network hop on top.
+- **Concurrent streams** ([concurrency.md](experiments/results/concurrency.md)). 5,000 slow streams (1 token/s, 60 s each) opened over a minute: all 5,000 completed, 4,916 were active at once, and heap in use was 287 MiB, about 57 KiB per stream above idle. The k6 run ([concurrency-k6.md](experiments/results/concurrency-k6.md)) reached 4,976 concurrent streams at about 55 KiB each.
+
+## Operating notes
+
+- **Redis must run without persistence, and budget Redis clients without
+  retries.** Both protect G1. A Redis restored from a dump holds stale budget
+  counters above the Postgres truth while the `budget:gen` marker survives, so
+  nothing would trigger a rebuild; an empty Redis is detected and rebuilt from
+  the ledger. Budget refunds are `INCRBY`, which is not idempotent: a client
+  that re-sends a command whose reply was lost could apply a refund twice. The
+  gateway builds its client with `MaxRetries: -1`; keep it that way.
+- **`RESERVATION_TTL` must exceed the longest request.** The reconciler expires
+  a reservation older than the TTL and charges it in full; a stream still
+  running at that point is settled against an expired row and its refund is
+  lost (the tenant is overcharged, never undercharged). Size it from
+  `FIRST_BYTE_TIMEOUT`, the largest `max_tokens` and the slowest token rate.
+- **`/metrics` is unauthenticated.** It exposes request counts, budget totals
+  and breaker states. Bind it to a private network or put it behind a proxy.
+- **Budget changes to an existing tenant** made directly in Postgres reach
+  Redis only on the next rebuild (when `budget:gen` is missing).
+
+## Limitations
+
+- One dialect: OpenAI chat-completions SSE, upstream and downstream. No
+  translation to other provider APIs.
+- No admin UI and no tenant management API; `cmd/gateway-admin` creates
+  tenants.
+- No Redis-down cooldown: in `fail_open` / `local_fraction` every request
+  still tries Redis first (200 ms timeout) while it is down.
+- Drift between Redis budget counters and the ledger after a Redis blip (a
+  refund that failed after the ledger settled leaves Redis low, which refuses
+  money the tenant has) only heals on a rebuild.
+- OpenTelemetry spans are not implemented; observability is Prometheus
+  metrics and structured logs.
+- A stream that ends without a usage chunk is settled at its input estimate
+  plus the byte length of the text received. That is a safe upper bound but
+  usually exceeds the token-based reservation, so it is capped at the
+  reservation and the `actual > reserved` metric fires (see the strategy
+  results above).
+
+## Development
+
+```sh
+make test     # go test -race ./...
+make itest    # integration tests: needs `make up` and the env vars above,
+              # plus TOXIPROXY_URL=http://127.0.0.1:8474 and TOXIPROXY_REDIS_ADDR=127.0.0.1:26379;
+              # run packages serially (-p 1), they share one Redis DB
+make experiments
+```
