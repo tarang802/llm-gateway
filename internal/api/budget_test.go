@@ -53,6 +53,7 @@ type budgetEnv struct {
 	rdb    *redis.Client
 	fp     *fakeprovider.Provider
 	gw     *httptest.Server
+	h      http.Handler // the gateway handler gw serves
 	m      *budget.Manager
 	tenant ledger.Tenant
 	key    string
@@ -85,12 +86,13 @@ func newBudgetEnvFor(t *testing.T, upstreamHandler http.Handler, budgetMicro int
 		Router: rt,
 	}, proxy.Options{ChanSize: 64})
 	m := budget.NewManager(store, rdb, 2*time.Minute, reservationOn)
-	gw := httptest.NewServer(api.NewServer(api.Deps{
+	h := api.NewServer(api.Deps{
 		Proxy: p, Router: rt, WriteTimeout: 5 * time.Second,
 		Auth: auth.New(store, 30*time.Second, time.Now), Budget: m,
-	}))
+	})
+	gw := httptest.NewServer(h)
 	t.Cleanup(gw.Close)
-	return budgetEnv{store: store, rdb: rdb, gw: gw, m: m, tenant: tn, key: key}
+	return budgetEnv{store: store, rdb: rdb, gw: gw, h: h, m: m, tenant: tn, key: key}
 }
 
 func (e budgetEnv) post(t *testing.T, body, idemKey string) (*http.Response, error) {

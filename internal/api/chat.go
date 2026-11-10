@@ -385,8 +385,10 @@ func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstr
 	})
 	out := s.serve(w, r, req, extend)
 
-	// The client may be gone; the money still has to be accounted for.
-	ctx := context.WithoutCancel(r.Context())
+	// The client may be gone, or the server shutting down; the money still
+	// has to be accounted for.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), settleTimeout)
+	defer cancel()
 	actual, providers, produced := settlement(cands, out.PerDeployment)
 	if !produced {
 		if err := s.deps.Budget.Release(ctx, res); err != nil {

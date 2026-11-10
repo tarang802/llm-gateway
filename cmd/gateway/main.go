@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -176,26 +177,18 @@ func run(log *slog.Logger) error {
 	}()
 	defer func() { rcancel(); <-rdone }()
 
-	errc := make(chan error, 1)
-	go func() {
-		log.Info("gateway listening", "addr", settings.ListenAddr, "deployments", len(deployments))
-		errc <- srv.ListenAndServe()
-	}()
-
-	select {
-	case err := <-errc:
-		if !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
-	case <-ctx.Done():
-	}
-
-	log.Info("shutting down")
-	sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(sctx); err != nil {
+	ln, err := net.Listen("tcp", settings.ListenAddr)
+	if err != nil {
 		return err
 	}
-	return nil
+	log.Info("gateway listening", "addr", ln.Addr().String(), "deployments", len(deployments))
+	// On SIGINT/SIGTERM: stop accepting, let requests finish for up to 10 s,
+	// then cancel the rest and wait for their budget settlement. Serve
+	// returns only after that, so the deferred Redis and Postgres closes run
+	// after the last handler.
+	err = api.Serve(ctx, srv, ln, 10*time.Second)
+	if ctx.Err() != nil {
+		log.Info("shut down")
+	}
+	return err
 }
