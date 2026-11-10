@@ -18,6 +18,19 @@ import (
 	"github.com/tarang802/llm-gateway/internal/router"
 	"github.com/tarang802/llm-gateway/internal/stream"
 	"github.com/tarang802/llm-gateway/internal/upstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	semconv "go.opentelemetry.io/otel/semconv/v1.27.0"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// Span attributes the proxy sets beyond the GenAI semantic conventions.
+const (
+	attrDeployment = attribute.Key("gateway.deployment")
+	attrStrategy   = attribute.Key("gateway.failover.strategy")
+	attrFailover   = attribute.Key("gateway.failover.kind") // restart or continuation
+	attrErrorType  = attribute.Key("error.type")
 )
 
 // Deps are the proxy's collaborators.
@@ -27,6 +40,9 @@ type Deps struct {
 	Retry  *retry.Budget // nil disables retries, restarts and continuations
 	// Metrics records retries and time to first token; nil records nothing.
 	Metrics *metrics.Metrics
+	// Tracer starts one client span per upstream attempt; nil uses the
+	// global provider (a no-op unless telemetry.Setup installed one).
+	Tracer trace.Tracer
 }
 
 // Options tunes the proxy.
@@ -117,6 +133,9 @@ func New(deps Deps, opts Options) *Proxy {
 	if opts.SpliceBound <= 0 {
 		opts.SpliceBound = 200
 	}
+	if deps.Tracer == nil {
+		deps.Tracer = otel.Tracer("github.com/tarang802/llm-gateway/internal/proxy")
+	}
 	return &Proxy{deps: deps, opts: opts, rnd: rand.New(rand.NewSource(time.Now().UnixNano()))}
 }
 
@@ -151,10 +170,10 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 		p.deps.Retry.RecordAttempt()
 	}
 	var (
-		cur        = req // the request the next attempt sends
-		continuing bool  // cur continues text the client already has
-		failover   bool  // the next attempt is a restart or continuation
-		content    int   // content chunks flushed so far
+		cur        = req  // the request the next attempt sends
+		continuing bool   // cur continues text the client already has
+		fkind      string // "restart" or "continuation": the next attempt is a failover
+		content    int    // content chunks flushed so far
 	)
 	for retryIdx := 0; ; retryIdx++ {
 		d, report, err := p.deps.Router.Pick(req.Model, tried)
@@ -175,10 +194,10 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 			}
 		}
 		tried[d.Name] = true
-		if failover {
+		if fkind != "" {
 			out.FailoverUsed = true
 		}
-		res := p.attempt(ctx, cur, sink, d, report, &out, continuing)
+		res := p.attempt(ctx, cur, sink, d, report, &out, continuing, fkind)
 		content += res.content
 
 		switch p.next(&out, res, so.extend != nil) {
@@ -186,9 +205,9 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 			return out
 		case actRetry: // same request, another deployment
 		case actRestart:
-			cur, continuing, failover = req, false, true
+			cur, continuing, fkind = req, false, "restart"
 		case actContinue:
-			cur, continuing, failover = continuationRequest(req, out.OutputText, content), true, true
+			cur, continuing, fkind = continuationRequest(req, out.OutputText, content), true, "continuation"
 		}
 		if p.deps.Retry == nil || out.Attempts >= maxAttempts {
 			return out
@@ -219,8 +238,9 @@ type attemptResult struct {
 }
 
 // attempt makes one upstream attempt on d and records its result in out.
-// continuing splices the stream onto out.OutputText.
-func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stream.Sink, d config.Deployment, report func(breaker.Outcome, time.Duration), out *Outcome, continuing bool) attemptResult {
+// continuing splices the stream onto out.OutputText. fkind names a failover
+// attempt ("restart" or "continuation"); it is empty for a first try or retry.
+func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stream.Sink, d config.Deployment, report func(breaker.Outcome, time.Duration), out *Outcome, continuing bool, fkind string) attemptResult {
 	// Every admitted attempt must report exactly once on every path, or a
 	// half-open breaker wedges. Default to Ignore until an outcome is decided.
 	outcome, retryAfter := breaker.Ignore, time.Duration(0)
@@ -228,6 +248,26 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 	out.Deployments = append(out.Deployments, d.Name)
 	out.Attempts++
 	out.Err, out.ErrKind, out.ClientGone = nil, upstream.KindNone, false
+
+	ctx, span := p.deps.Tracer.Start(ctx, "attempt", trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(
+			semconv.GenAISystemKey.String(d.Adapter),
+			semconv.GenAIRequestModel(d.UpstreamModel),
+			attrDeployment.String(d.Name),
+		))
+	if fkind != "" {
+		span.SetAttributes(attrStrategy.String(string(out.Strategy)), attrFailover.String(fkind))
+	}
+	// The span ends on every return path, after the attempt's error, if any,
+	// is recorded on it.
+	defer func() {
+		if out.Err != nil {
+			typ := out.ErrKind.String()
+			span.SetAttributes(attrErrorType.String(typ))
+			span.SetStatus(codes.Error, typ)
+		}
+		span.End()
+	}()
 
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -268,6 +308,10 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 	out.OutputText += res.Text
 	du := DeploymentUsage{Deployment: d.Name, OutputText: rs.text.String(), EstInputTokens: budget.EstimateInputTokens(req.Messages)}
 	if res.Usage != nil {
+		span.SetAttributes(
+			semconv.GenAIUsageInputTokens(res.Usage.PromptTokens),
+			semconv.GenAIUsageOutputTokens(res.Usage.CompletionTokens),
+		)
 		du.Usage = *res.Usage
 		out.Usage.PromptTokens += du.Usage.PromptTokens
 		out.Usage.CompletionTokens += du.Usage.CompletionTokens

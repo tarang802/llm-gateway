@@ -30,6 +30,7 @@ import (
 	"github.com/tarang802/llm-gateway/internal/reconciler"
 	"github.com/tarang802/llm-gateway/internal/retry"
 	"github.com/tarang802/llm-gateway/internal/router"
+	"github.com/tarang802/llm-gateway/internal/telemetry"
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
 
@@ -49,6 +50,23 @@ func run(log *slog.Logger) error {
 	deployments, err := config.Load(settings.DeploymentsPath)
 	if err != nil {
 		return err
+	}
+
+	// Tracing is off (no-op provider) unless an OTLP endpoint is set.
+	otlpEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+	shutdownTracing, err := telemetry.Setup(context.Background(), otlpEndpoint)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := shutdownTracing(sctx); err != nil {
+			log.Warn("flushing traces failed", "err", err)
+		}
+	}()
+	if otlpEndpoint != "" {
+		log.Info("tracing enabled", "otlp_endpoint", otlpEndpoint)
 	}
 
 	if settings.DatabaseURL == "" {

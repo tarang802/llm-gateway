@@ -120,6 +120,8 @@ an environment variable:
 | `RETRY_RATIO` | `0.2` | Retries in a 10s window may not exceed this fraction of first attempts… |
 | `RETRY_FLOOR` | `3` | …plus this many per second. |
 | `ROUTING` | `weighted` | `weighted` (random by weight) or `ewma` (lowest smoothed time to first token). |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | (empty) | OTLP/HTTP collector base URL, e.g. `http://127.0.0.1:4318` (`/v1/traces` is appended). Empty turns tracing off. |
+| `OTEL_SERVICE_NAME` | `llm-gateway` | `service.name` on exported spans. |
 
 The circuit breaker uses fixed defaults: opens at ≥50% failures over at least 5
 requests in a 10s window (or immediately on a 429), 10s cooldown doubling to a
@@ -227,6 +229,20 @@ All numbers below come from the committed results files, produced by
   and breaker states. Bind it to a private network or put it behind a proxy.
 - **Budget changes to an existing tenant** made directly in Postgres reach
   Redis only on the next rebuild (when `budget:gen` is missing).
+- **Tracing is optional.** With `OTEL_EXPORTER_OTLP_ENDPOINT` unset the tracer
+  is the OpenTelemetry no-op and nothing is exported. With it set, spans are
+  batched to that collector over OTLP/HTTP, and an incoming W3C `traceparent`
+  becomes the parent. Each request gets a `chat` server span (tenant ID, never
+  the API key; `gen_ai.request.model`; `gateway.outcome` = `ok`,
+  `client_cancel` or the error type, with Error status on failure) and one
+  `attempt` client span per upstream try, retries and failover restarts or
+  continuations included (`gen_ai.system`, upstream `gen_ai.request.model`,
+  `gateway.deployment`, `gen_ai.usage.input_tokens` / `output_tokens` when the
+  upstream reports usage, `gateway.failover.strategy` / `.kind` on failover).
+  Pinned to `go.opentelemetry.io/otel` v1.32.0 (otel, sdk, trace and the
+  `otlptracehttp` exporter), the newest release that leaves this module's
+  `go 1.22` directive alone (v1.33 to v1.35 declare `go 1.22.0`, which
+  `go get` copies into go.mod); attribute names come from `semconv/v1.27.0`.
 
 ## Limitations
 

@@ -26,6 +26,12 @@ import (
 	"github.com/tarang802/llm-gateway/internal/sse"
 	"github.com/tarang802/llm-gateway/internal/stream"
 	"github.com/tarang802/llm-gateway/internal/upstream"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	semconv "go.opentelemetry.io/otel/semconv/v1.27.0"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const maxBodyBytes = 1 << 20
@@ -141,12 +147,54 @@ const (
 	outClientGone    = "client_gone"
 )
 
-// handleChat counts every chat request once, by outcome, and times it.
+// Chat span attributes beyond the GenAI semantic conventions.
+const (
+	attrTenant    = attribute.Key("gateway.tenant")
+	attrOutcome   = attribute.Key("gateway.outcome")
+	attrErrorType = attribute.Key("error.type")
+)
+
+// chatTrace carries what the chat span needs from deep in the handler.
+type chatTrace struct {
+	errType string // upstream error type of a failed proxied request
+}
+
+type chatTraceKey struct{}
+
+// handleChat counts every chat request once, by outcome, and times it. It
+// also wraps the request in a "chat" server span, continuing an incoming
+// traceparent, which ends on every path, a panic included.
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	outcome := s.chat(w, r)
+	ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+	ctx, span := s.deps.Tracer.Start(ctx, "chat", trace.WithSpanKind(trace.SpanKindServer))
+	ct := &chatTrace{}
+	outcome := "panic" // what the span reports if chat never returns
+	defer func() { endChatSpan(span, outcome, ct.errType) }()
+
+	outcome = s.chat(w, r.WithContext(context.WithValue(ctx, chatTraceKey{}, ct)))
 	s.deps.Metrics.Request(outcome)
 	s.deps.Metrics.StreamDuration(time.Since(start))
+}
+
+// endChatSpan records the request outcome on span and ends it: "ok",
+// "client_cancel", or an error type, in which case the status is Error. A
+// failed upstream request reports its upstream error type (upstream_timeout,
+// ...); anything else reports its requests-metric outcome.
+func endChatSpan(span trace.Span, outcome, errType string) {
+	o := outcome
+	switch {
+	case outcome == outClientGone:
+		o = "client_cancel"
+	case outcome == outUpstreamError && errType != "":
+		o = errType
+	}
+	span.SetAttributes(attrOutcome.String(o))
+	if outcome != outOK && outcome != outClientGone {
+		span.SetAttributes(attrErrorType.String(o))
+		span.SetStatus(codes.Error, o)
+	}
+	span.End()
 }
 
 // outcomeOf classifies a served request for the requests metric.
@@ -182,6 +230,8 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) string {
 		return outUnavailable
 	}
 	r = r.WithContext(context.WithValue(r.Context(), tenantCtxKey{}, tenant))
+	span := trace.SpanFromContext(r.Context())
+	span.SetAttributes(attrTenant.String(tenant.ID))
 
 	if s.deps.Limiter != nil {
 		dec, err := s.deps.Limiter.Allow(r.Context(), tenant.ID, tenant.RPMLimit, tenant.RPMLimit)
@@ -219,6 +269,7 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) string {
 		writeError(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return outClientError
 	}
+	span.SetAttributes(semconv.GenAIRequestModel(req.Model))
 	if len(req.Messages) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "messages must not be empty")
 		return outClientError
@@ -242,6 +293,11 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request, req upstream.Chat
 	}
 	if errors.Is(out.Err, stream.ErrSlowClient) {
 		s.deps.Metrics.SlowClientDisconnect()
+	}
+	if ct, ok := r.Context().Value(chatTraceKey{}).(*chatTrace); ok && out.Err != nil {
+		if _, typ, ok := upstreamError(out.ErrKind); ok {
+			ct.errType = typ
+		}
 	}
 	return out
 }

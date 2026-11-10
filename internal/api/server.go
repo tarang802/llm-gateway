@@ -14,6 +14,8 @@ import (
 	"github.com/tarang802/llm-gateway/internal/metrics"
 	"github.com/tarang802/llm-gateway/internal/proxy"
 	"github.com/tarang802/llm-gateway/internal/router"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Deps are the API's collaborators.
@@ -44,6 +46,9 @@ type Deps struct {
 	Metrics *metrics.Metrics
 	// MetricsHandler serves GET /metrics; nil leaves the route unregistered.
 	MetricsHandler http.Handler
+	// Tracer starts the server span of each chat request; nil uses the
+	// global provider (a no-op unless telemetry.Setup installed one).
+	Tracer trace.Tracer
 }
 
 type server struct {
@@ -52,6 +57,9 @@ type server struct {
 
 // NewServer returns the gateway's HTTP handler.
 func NewServer(deps Deps) http.Handler {
+	if deps.Tracer == nil {
+		deps.Tracer = otel.Tracer("github.com/tarang802/llm-gateway/internal/api")
+	}
 	s := &server{deps: deps}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
