@@ -255,6 +255,56 @@ func TestContinuesNumbering(t *testing.T) {
 	}
 }
 
+func continuation(t *testing.T, o fakeprovider.Options, prefix string, n int) []string {
+	t.Helper()
+	srv := httptest.NewServer(fakeprovider.New(o))
+	defer srv.Close()
+	b := basic(n)
+	b.Messages = append(b.Messages, msg{Role: "assistant", Content: prefix})
+	resp, err := post(t, context.Background(), srv.URL, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	texts, usage, done, err := readAll(t, resp.Body)
+	if err != nil || !done {
+		t.Fatalf("done=%v err=%v", done, err)
+	}
+	if usage == nil || usage.CompletionTokens != n {
+		t.Fatalf("usage %+v, want %d completion tokens", usage, n)
+	}
+	return texts
+}
+
+func TestContinueOverlap(t *testing.T) {
+	got := continuation(t, fakeprovider.Options{ContinueOverlap: 2}, "tok0001 tok0002 tok0003 ", 3)
+	if strings.Join(got, "") != "tok0002 tok0003 tok0004 " {
+		t.Fatalf("texts = %q, want the last 2 prefix tokens re-emitted first", got)
+	}
+	// Overlap larger than the prefix starts from the beginning.
+	got = continuation(t, fakeprovider.Options{ContinueOverlap: 5}, "tok0001 ", 2)
+	if strings.Join(got, "") != "tok0001 tok0002 " {
+		t.Fatalf("texts = %q", got)
+	}
+	// Without a prefix, the option does nothing.
+	got = continuation(t, fakeprovider.Options{ContinueOverlap: 2}, "", 2)
+	if strings.Join(got, "") != "tok0001 tok0002 " {
+		t.Fatalf("texts = %q", got)
+	}
+}
+
+func TestRestartNumbering(t *testing.T) {
+	got := continuation(t, fakeprovider.Options{RestartNumbering: true}, "tok0001 tok0002 tok0003 ", 4)
+	if strings.Join(got, "") != "tok0001 tok0002 tok0003 tok0004 " {
+		t.Fatalf("texts = %q, want numbering restarted at tok0001", got)
+	}
+	// RestartNumbering wins over ContinueOverlap.
+	got = continuation(t, fakeprovider.Options{RestartNumbering: true, ContinueOverlap: 1}, "tok0001 tok0002 ", 1)
+	if strings.Join(got, "") != "tok0001 " {
+		t.Fatalf("texts = %q", got)
+	}
+}
+
 func TestLatencyDelaysResponse(t *testing.T) {
 	srv := httptest.NewServer(fakeprovider.New(fakeprovider.Options{Latency: 150 * time.Millisecond}))
 	defer srv.Close()

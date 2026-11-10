@@ -33,6 +33,15 @@ type Options struct {
 	Empty        bool          // zero-usage chunk and [DONE], no content
 	Seed         int64
 	RetryAfter   time.Duration // Retry-After on 429 when > 0
+
+	// ContinueOverlap > 0: when the request ends with an assistant message
+	// (a continuation), first re-emit its last ContinueOverlap tokens, the
+	// overlap a splice has to remove. The re-emitted tokens count toward
+	// max_tokens, as they would for a real model.
+	ContinueOverlap int
+	// RestartNumbering: when continuing, number from tok0001 again, like a
+	// model that restates its answer from the beginning.
+	RestartNumbering bool
 }
 
 // Stats is a snapshot of provider counters.
@@ -163,6 +172,12 @@ func (p *Provider) stream(w http.ResponseWriter, r *http.Request, req *request, 
 	start := 0
 	if n := len(req.Messages); n > 0 && req.Messages[n-1].Role == "assistant" {
 		start = strings.Count(req.Messages[n-1].Content, "tok")
+		switch {
+		case opts.RestartNumbering:
+			start = 0
+		case opts.ContinueOverlap > 0:
+			start = max(start-opts.ContinueOverlap, 0)
+		}
 	}
 	promptBytes := 0
 	for _, m := range req.Messages {

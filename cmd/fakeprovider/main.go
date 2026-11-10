@@ -23,6 +23,8 @@ func main() {
 	flag.BoolVar(&o.Empty, "empty", false, "emit usage and [DONE] with no content")
 	flag.Int64Var(&o.Seed, "seed", 1, "RNG seed for fault decisions")
 	flag.DurationVar(&o.RetryAfter, "retry-after", 0, "Retry-After on 429 responses")
+	flag.IntVar(&o.ContinueOverlap, "continue-overlap", 0, "on a continuation, re-emit the last k tokens of the assistant prefix first")
+	flag.BoolVar(&o.RestartNumbering, "restart-numbering", false, "on a continuation, number from tok0001 again")
 	flag.Parse()
 
 	srv := &http.Server{
