@@ -47,6 +47,8 @@ func upstreamError(k upstream.Kind) (status int, typ string, ok bool) {
 		return http.StatusBadGateway, "upstream_malformed", true
 	case upstream.KindClient:
 		return http.StatusBadRequest, "upstream_client_error", true
+	case upstream.KindAuth:
+		return http.StatusBadGateway, "upstream_auth_error", true
 	case upstream.KindCanceled:
 		return 0, "", false
 	}
@@ -62,6 +64,7 @@ var upstreamMessages = map[string]string{
 	"upstream_dropped":      "the upstream stream ended unexpectedly",
 	"upstream_malformed":    "the upstream deployment sent a malformed response",
 	"upstream_client_error": "the upstream deployment rejected the request",
+	"upstream_auth_error":   "the upstream deployment refused the gateway's credentials",
 	"upstream_server_error": "the upstream deployment failed",
 }
 
@@ -83,7 +86,9 @@ func upstreamClientMessage(typ string, err error) string {
 }
 
 // providerMessage extracts the human-readable message from an error body:
-// {"error":{"message":..}}, {"error":".."}, {"message":..}, or the raw text.
+// {"error":{"message":..}}, {"error":".."}, {"message":..}, or the raw text
+// when it is a single line of plain text. Anything else, such as an HTML
+// error page from a proxy in between, yields "".
 func providerMessage(body string) string {
 	body = strings.TrimSpace(body)
 	var v struct {
@@ -91,6 +96,9 @@ func providerMessage(body string) string {
 		Message string          `json:"message"`
 	}
 	if json.Unmarshal([]byte(body), &v) != nil {
+		if strings.ContainsAny(body, "\n\r<>") {
+			return ""
+		}
 		return body
 	}
 	var nested struct {

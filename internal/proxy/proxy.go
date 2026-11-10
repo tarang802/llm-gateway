@@ -353,7 +353,7 @@ func verdict(k upstream.Kind, err error) (breaker.Outcome, time.Duration) {
 			return breaker.RateLimited, se.RetryAfter
 		}
 		return breaker.RateLimited, 0
-	case upstream.KindServer, upstream.KindTimeout, upstream.KindDropped, upstream.KindMalformed:
+	case upstream.KindServer, upstream.KindTimeout, upstream.KindDropped, upstream.KindMalformed, upstream.KindAuth:
 		return breaker.Failure, 0
 	}
 	// Canceled, and a provider 4xx (the request's fault).

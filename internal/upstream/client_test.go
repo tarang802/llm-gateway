@@ -124,7 +124,7 @@ func TestStatus429(t *testing.T) {
 }
 
 func TestStatusClassification(t *testing.T) {
-	for code, want := range map[int]upstream.Kind{500: upstream.KindServer, 503: upstream.KindServer, 400: upstream.KindClient, 404: upstream.KindClient} {
+	for code, want := range map[int]upstream.Kind{500: upstream.KindServer, 503: upstream.KindServer, 400: upstream.KindClient, 404: upstream.KindClient, 401: upstream.KindAuth, 403: upstream.KindAuth} {
 		code := code
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "nope", code)

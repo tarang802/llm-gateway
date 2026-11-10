@@ -89,7 +89,10 @@ it is a JSON error with 400 / 401 / 402 (budget) / 409 (idempotency key reused)
 `upstream_timeout`, `upstream_rate_limited`, `upstream_server_error`, ...) / 503
 (no healthy deployment, or a store unavailable). Upstream errors carry a fixed
 message; only a provider 4xx (`upstream_client_error`, 400) forwards the
-provider's own message, with anything key-like removed, capped at 256 bytes.
+provider's own message, with anything key-like removed, capped at 256 bytes,
+and only when it is JSON or one line of plain text. A provider 401 or 403 means
+the deployment's own key was refused: it is `upstream_auth_error` (502), counts
+against that deployment's breaker and is retried on another deployment.
 Send `Idempotency-Key: <key>` (at most 255 bytes) to make a request chargeable
 at most once.
 

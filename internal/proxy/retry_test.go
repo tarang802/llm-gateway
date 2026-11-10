@@ -146,6 +146,22 @@ func TestNoRetryWithoutBudgetOrOnClientError(t *testing.T) {
 	}
 }
 
+// TestUpstreamAuthFailureFailsOver: a 401 from a deployment is the gateway's
+// credential problem, not the request's, so the request is retried on
+// another deployment and the breaker hears a failure.
+func TestUpstreamAuthFailureFailsOver(t *testing.T) {
+	denied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"Incorrect API key provided"}}`, http.StatusUnauthorized)
+	}))
+	defer denied.Close()
+	b := startProvider(t, fakeprovider.Options{})
+	ds := []config.Deployment{dep("a", provider{url: denied.URL}, 1_000_000), dep("b", b, 1)}
+	out := newProxy(ds, newBudget(), proxy.Options{Sleep: noSleep}).Serve(context.Background(), req(5), &sink{})
+	if out.Err != nil || out.Attempts != 2 || len(out.Deployments) != 2 || out.Deployments[1] != "b" {
+		t.Fatalf("out = %+v", out)
+	}
+}
+
 func TestRetryBackoffHonorsCancel(t *testing.T) {
 	a := startProvider(t, fakeprovider.Options{Rate5xx: 1})
 	b := startProvider(t, fakeprovider.Options{})

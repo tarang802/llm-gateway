@@ -85,6 +85,9 @@ const (
 	KindMalformed
 	KindCanceled
 	KindClient
+	// KindAuth is a 401 or 403: the provider refused the gateway's own
+	// credential. It is the deployment's fault, not the request's.
+	KindAuth
 )
 
 func (k Kind) String() string {
@@ -103,6 +106,8 @@ func (k Kind) String() string {
 		return "canceled"
 	case KindClient:
 		return "client"
+	case KindAuth:
+		return "auth"
 	}
 	return "none"
 }
@@ -121,6 +126,8 @@ func Classify(err error) Kind {
 			return KindRateLimited
 		case se.Code >= 500:
 			return KindServer
+		case se.Code == http.StatusUnauthorized, se.Code == http.StatusForbidden:
+			return KindAuth
 		default:
 			return KindClient
 		}

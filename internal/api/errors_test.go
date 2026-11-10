@@ -59,8 +59,8 @@ func TestProviderClientErrorIsSanitized(t *testing.T) {
 	long := strings.Repeat("too long ", 80)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		fmt.Fprintf(w, `{"error":{"message":"Incorrect API key provided: %s. Header was Bearer %s. %s","type":"invalid_request_error"}}`, key, key, long)
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `{"error":{"message":"Invalid request, key echoed: %s. Header was Bearer %s. %s","type":"invalid_request_error"}}`, key, key, long)
 	}))
 	t.Cleanup(up.Close)
 	gw := newRoutedGateway(t, oneDeployment(up.URL), "")
@@ -72,7 +72,7 @@ func TestProviderClientErrorIsSanitized(t *testing.T) {
 	if typ != "upstream_client_error" {
 		t.Fatalf("type %q", typ)
 	}
-	if !strings.Contains(msg, "Incorrect API key provided") {
+	if !strings.Contains(msg, "Invalid request, key echoed") {
 		t.Fatalf("provider message not forwarded: %q", msg)
 	}
 	if strings.Contains(raw, "Abcdef0123456789") || strings.Contains(raw, "sk-proj") {
@@ -81,8 +81,54 @@ func TestProviderClientErrorIsSanitized(t *testing.T) {
 	if len(msg) > 256 {
 		t.Fatalf("message is %d bytes, want <= 256", len(msg))
 	}
-	if strings.Contains(raw, up.URL) || strings.Contains(raw, "status 401") {
+	if strings.Contains(raw, up.URL) || strings.Contains(raw, "status 400") {
 		t.Fatalf("client body leaks internal error text: %s", raw)
+	}
+}
+
+// TestProviderAuthErrorIsGatewayFault: a 401 or 403 means the gateway's own
+// provider credential was refused. The caller gets a 502 with a fixed
+// message and none of the provider's text.
+func TestProviderAuthErrorIsGatewayFault(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			fmt.Fprint(w, `{"error":{"message":"Incorrect API key provided: sk-proj-Abcd...6789"}}`)
+		}))
+		gw := newRoutedGateway(t, oneDeployment(up.URL), "")
+		resp := post(t, gw, streamBody)
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("%d: status %d, want 502", code, resp.StatusCode)
+		}
+		typ, _, raw := errorOf(t, resp)
+		if typ != "upstream_auth_error" {
+			t.Fatalf("%d: type %q", code, typ)
+		}
+		if strings.Contains(raw, "Incorrect API key") || strings.Contains(raw, "sk-proj") {
+			t.Fatalf("%d: provider text forwarded: %s", code, raw)
+		}
+		up.Close()
+	}
+}
+
+// TestProviderNonJSONErrorNotForwarded: an HTML or multi-line plain body
+// (an intermediate proxy's error page) is not forwarded to the caller.
+func TestProviderNonJSONErrorNotForwarded(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, "<html><body>\n<h1>400 Bad Request</h1>\n<hr>nginx/1.25.3 on internal-lb-7</body></html>")
+	}))
+	t.Cleanup(up.Close)
+	gw := newRoutedGateway(t, oneDeployment(up.URL), "")
+	resp := post(t, gw, streamBody)
+	_, msg, raw := errorOf(t, resp)
+	if strings.Contains(raw, "nginx") || strings.Contains(raw, "internal-lb") || strings.Contains(raw, "<html") {
+		t.Fatalf("proxy page forwarded: %s", raw)
+	}
+	if msg != "the upstream deployment rejected the request" {
+		t.Fatalf("msg %q", msg)
 	}
 }
 
