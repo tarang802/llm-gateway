@@ -116,11 +116,11 @@ func TestOverReserveCounterFunc(t *testing.T) {
 	n := int64(3)
 	m.ObserveOverReserve(func() int64 { return n })
 	expect := `
-# HELP budget_settle_over_reserve_total Settles whose actual cost exceeded the reservation.
-# TYPE budget_settle_over_reserve_total counter
-budget_settle_over_reserve_total 3
+# HELP gateway_budget_settle_over_reserve_total Settles whose provider-reported cost exceeded the reservation.
+# TYPE gateway_budget_settle_over_reserve_total counter
+gateway_budget_settle_over_reserve_total 3
 `
-	if err := testutil.GatherAndCompare(reg, strings.NewReader(expect), "budget_settle_over_reserve_total"); err != nil {
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(expect), "gateway_budget_settle_over_reserve_total"); err != nil {
 		t.Fatal(err)
 	}
 }

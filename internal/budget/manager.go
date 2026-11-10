@@ -118,7 +118,8 @@ func NewManager(store *ledger.Store, rdb *redis.Client, ttl time.Duration, reser
 
 // OverReserveCount is how many settles saw an actual cost above the
 // reservation (capped at the reservation). It should stay zero because
-// max_tokens is enforced upstream.
+// max_tokens is enforced upstream. Settle's actual is meant to be
+// provider-reported; callers cap estimates at the reservation themselves.
 func (m *Manager) OverReserveCount() int64 { return m.overReserve.Load() }
 
 // LateSettleCount is how many settles and releases found their reservation

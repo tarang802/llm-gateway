@@ -389,7 +389,7 @@ func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstr
 	// has to be accounted for.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), settleTimeout)
 	defer cancel()
-	actual, providers, produced := settlement(cands, out.PerDeployment)
+	actual, providers, produced, estimated := settlement(cands, out.PerDeployment)
 	if !produced {
 		if err := s.deps.Budget.Release(ctx, res); err != nil {
 			slog.Error("budget release failed", "request_id", res.RequestID, "tenant", tenantID, "err", err)
@@ -397,6 +397,12 @@ func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstr
 			s.deps.Metrics.Budget("released", res.Amount)
 		}
 		return outcomeOf(out)
+	}
+	if estimated {
+		// An estimate is an upper bound, usually above the token-priced
+		// reservation. Capping it here keeps the over-reserve alarm for
+		// provider-reported usage, where it means something is wrong.
+		actual = min(actual, res.Amount)
 	}
 	if settled, err := s.deps.Budget.Settle(ctx, res, actual, providers); err != nil {
 		slog.Error("budget settle failed", "request_id", res.RequestID, "tenant", tenantID, "err", err)
@@ -410,7 +416,8 @@ func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstr
 // own deployment. An attempt that reported no usage is charged its estimated
 // input and the byte length of the text it received, both upper bounds on
 // tokens. produced is false when no attempt produced output: release instead.
-func settlement(cands []config.Deployment, used []proxy.DeploymentUsage) (actual int64, providers string, produced bool) {
+// estimated is true when any attempt's cost is such an estimate.
+func settlement(cands []config.Deployment, used []proxy.DeploymentUsage) (actual int64, providers string, produced, estimated bool) {
 	byName := make(map[string]config.Deployment, len(cands))
 	for _, d := range cands {
 		byName[d.Name] = d
@@ -424,6 +431,7 @@ func settlement(cands []config.Deployment, used []proxy.DeploymentUsage) (actual
 		usage := u.Usage
 		if usage == (upstream.Usage{}) {
 			usage = upstream.Usage{PromptTokens: u.EstInputTokens, CompletionTokens: len(u.OutputText)}
+			estimated = true
 		}
 		if u.Usage.CompletionTokens > 0 || u.OutputText != "" {
 			produced = true
@@ -431,7 +439,7 @@ func settlement(cands []config.Deployment, used []proxy.DeploymentUsage) (actual
 		actual += budget.Actual(d, usage)
 		names = append(names, d.Name)
 	}
-	return actual, strings.Join(names, ","), produced
+	return actual, strings.Join(names, ","), produced, estimated
 }
 
 // writeDuplicate answers a reused Idempotency-Key with the original request.

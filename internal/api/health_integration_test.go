@@ -107,7 +107,7 @@ func TestBudgetMetricsFollowLedger(t *testing.T) {
 		`gateway_budget_micro_usd_total{kind="reserved"} 300`,
 		`gateway_budget_micro_usd_total{kind="settled"} 291`,
 		`gateway_requests_total{outcome="ok"} 1`,
-		"budget_settle_over_reserve_total 0",
+		"gateway_budget_settle_over_reserve_total 0",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("scrape lacks %q", want)

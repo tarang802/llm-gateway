@@ -141,7 +141,7 @@ func TestMetricsExposed(t *testing.T) {
 		"gateway_active_streams", "gateway_breaker_state", "gateway_retries_total",
 		"gateway_retry_budget_denied_total", "gateway_limiter_decisions_total",
 		"gateway_budget_micro_usd_total", "gateway_slow_client_disconnects_total",
-		"budget_settle_over_reserve_total",
+		"gateway_budget_settle_over_reserve_total",
 	} {
 		if !strings.Contains(body, "\n"+name) && !strings.HasPrefix(body, name) {
 			t.Errorf("metric %s missing from scrape", name)

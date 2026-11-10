@@ -427,3 +427,30 @@ func TestEmptyStreamReleased(t *testing.T) {
 		})
 	}
 }
+
+// A stream without a usage chunk is settled on an estimate (input estimate
+// plus output bytes) that usually exceeds the token-priced reservation. That
+// is not an over-reserve: only provider-reported usage may count as one.
+func TestEstimatedSettleIsNotOverReserve(t *testing.T) {
+	noUsage := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i := 0; i < 10; i++ {
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"word%04d \"}}]}\n\n", i)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	})
+	e := newBudgetEnvFor(t, noUsage, g1Budget, true, 1000)
+	resp, err := e.post(t, g1Body, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if n := e.m.OverReserveCount(); n != 0 {
+		t.Fatalf("OverReserveCount = %d, want 0 for an estimated settle", n)
+	}
+	got := e.ledger(t)
+	if got.byStatus["settled"] != 1 || got.settled != g1MaxCost {
+		t.Fatalf("ledger = %+v, want one row settled at the reservation (%d)", got, g1MaxCost)
+	}
+}

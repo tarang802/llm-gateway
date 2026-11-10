@@ -281,8 +281,9 @@ All numbers below come from the committed results files, produced by
 - A stream that ends without a usage chunk is settled at its input estimate
   plus the byte length of the text received. That is a safe upper bound but
   usually exceeds the token-based reservation, so it is capped at the
-  reservation and the `actual > reserved` metric fires (see the strategy
-  results above).
+  reservation: such a tenant is usually charged the full reservation. Only
+  provider-reported usage above the reservation counts in
+  `gateway_budget_settle_over_reserve_total`.
 
 ## Development
 

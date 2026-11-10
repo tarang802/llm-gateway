@@ -168,15 +168,15 @@ func (m *Metrics) SlowClientDisconnect() {
 	}
 }
 
-// ObserveOverReserve exports budget_settle_over_reserve_total from the
+// ObserveOverReserve exports gateway_budget_settle_over_reserve_total from the
 // budget manager's own counter.
 func (m *Metrics) ObserveOverReserve(f func() int64) {
 	if m == nil {
 		return
 	}
 	m.reg.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
-		Name: "budget_settle_over_reserve_total",
-		Help: "Settles whose actual cost exceeded the reservation.",
+		Name: "gateway_budget_settle_over_reserve_total",
+		Help: "Settles whose provider-reported cost exceeded the reservation.",
 	}, func() float64 { return float64(f()) }))
 }
 

@@ -219,8 +219,10 @@ over-reserving (the rebuild counts the row) rather than losing track of money.
 output_tokens × price_out` on the deployment(s) used. Token counts come from the
 provider's final `usage` chunk; if the stream ended without one, input uses the
 estimate and output uses the byte length of the text received. Settled amount is
-`min(actual, reserved)`; if `actual > reserved` a metric fires (it should never happen,
-because `max_tokens` is enforced). One transaction marks the row `settled`; then a Lua
+`min(actual, reserved)`. If provider-reported usage gives `actual > reserved`,
+`gateway_budget_settle_over_reserve_total` counts it (it should never happen, because
+`max_tokens` is enforced); an estimate, which is only an upper bound, never counts.
+One transaction marks the row `settled`; then a Lua
 script returns `reserved − settled` to `budget:{tenant}`.
 
 **Release**: no output tokens were produced (failure before first byte, every
