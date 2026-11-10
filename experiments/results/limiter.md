@@ -2,7 +2,7 @@ _Run 2026-11-10 06:17 IST on Windows 11 Home Single Language, 13th Gen Intel(R) 
 
 One tenant, limit 600 rpm (10/s), burst 20. Offered load 25 requests/s for 11s: Redis up 3s, cut through Toxiproxy for 5s, up again for 3s. Each request is an independent goroutine fired on schedule; with more than one instance, requests are dealt to separate Limiter objects (one per simulated gateway instance, GATEWAY_INSTANCES = 2) in the given proportion. The oracle is one exact token bucket fed every decision's timestamp (midpoint of the call), as if a single perfect limiter had seen all traffic.
 
-| scenario | requests | admitted | oracle | error % | Δ during outage | Δ after recovery | 503 (unavailable) | documented slack (outage) | within slack |
+| scenario | requests | admitted | oracle | error % | Δ during outage | Δ after recovery | 503 (unavailable) | documented slack (outage) | within slack (outage window) |
 |---|---|---|---|---|---|---|---|---|---|
 | Redis up throughout | 275 | 129 | 129 | +0.0 | — | — | 0 | ±1 (timing) | yes |
 | fail_open | 275 | 224 | 129 | +73.6 | +75 | +20 | 0 | unbounded | n/a |

@@ -249,7 +249,7 @@ type Result struct {
 func (r Result) OK() bool { return r.Status == 200 && r.Done && !r.ErrFrame && r.Err == nil }
 
 // Client is an HTTP client sized for many concurrent streams. It retries a
-// refused TCP connect for up to two seconds: Windows client editions cap a
+// refused TCP connect for up to 15 seconds: Windows client editions cap a
 // listener's accept backlog at 200, so a burst of several hundred
 // simultaneous connects is partly refused before the server sees it. The
 // request itself is never retried.

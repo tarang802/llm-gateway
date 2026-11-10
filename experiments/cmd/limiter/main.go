@@ -103,7 +103,7 @@ func main() {
 		"objects (one per simulated gateway instance, GATEWAY_INSTANCES = 2) in the given proportion. The oracle is one exact token bucket "+
 		"fed every decision's timestamp (midpoint of the call), as if a single perfect limiter had seen all traffic.\n\n",
 		*rpm, float64(*rpm)/60, *burst, *rate, *upFor+*downFor+*after, *upFor, *downFor, *after)
-	fmt.Print(xp.Table([]string{"scenario", "requests", "admitted", "oracle", "error %", "Δ during outage", "Δ after recovery", "503 (unavailable)", "documented slack (outage)", "within slack"}, rows))
+	fmt.Print(xp.Table([]string{"scenario", "requests", "admitted", "oracle", "error %", "Δ during outage", "Δ after recovery", "503 (unavailable)", "documented slack (outage)", "within slack (outage window)"}, rows))
 	fmt.Println()
 	fmt.Println("error % is (admitted − oracle) / oracle over the whole run; Δ is admitted − oracle among the decisions made during " +
 		"the outage and after Redis came back. Documented slack (design §3): fail_open is unbounded while Redis is down; fail_closed " +
@@ -189,6 +189,7 @@ func run(ctx context.Context, sc scenario) ([]decision, error) {
 		out struct {
 			sync.Mutex
 			phase int
+			err   error
 		}
 	)
 	start := time.Now()
@@ -196,12 +197,16 @@ func run(ctx context.Context, sc scenario) ([]decision, error) {
 		go func() {
 			time.Sleep(*upFor)
 			out.Lock()
-			_ = toxi(false)
+			if err := toxi(false); err != nil && out.err == nil {
+				out.err = fmt.Errorf("cut redis: %w", err)
+			}
 			out.phase = 1
 			out.Unlock()
 			time.Sleep(*downFor)
 			out.Lock()
-			_ = toxi(true)
+			if err := toxi(true); err != nil && out.err == nil {
+				out.err = fmt.Errorf("restore redis: %w", err)
+			}
 			out.phase = 2
 			out.Unlock()
 		}()
@@ -247,5 +252,10 @@ func run(ctx context.Context, sc scenario) ([]decision, error) {
 	wg.Wait()
 	// Let the outage goroutine finish before the next scenario.
 	time.Sleep(time.Until(start.Add(*upFor + *downFor + 100*time.Millisecond)))
+	out.Lock()
+	defer out.Unlock()
+	if out.err != nil {
+		return nil, fmt.Errorf("toxiproxy at %s: %w", *toxiURL, out.err)
+	}
 	return ds, nil
 }
