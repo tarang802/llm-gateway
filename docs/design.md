@@ -41,8 +41,7 @@ written by hand.
 Go 1.22+ (`net/http`, `context`), Redis 7 with Lua scripts (`go-redis`), PostgreSQL 16
 (`pgx`), Prometheus client, k6, Toxiproxy, Docker Compose.
 
-Go is chosen for per-connection concurrency and cancellation. If Go blocks progress
-badly, record an ADR in `docs/adr/` and move to TypeScript.
+Go is chosen for per-connection concurrency and cancellation.
 
 ## Architecture
 
@@ -81,7 +80,6 @@ internal/upstream/    OpenAI-style adapter (the only dialect)
 internal/metrics/     Prometheus collectors
 deploy/               docker-compose.yml, toxiproxy config
 experiments/          k6 scripts, experiment runners, results
-docs/adr/             architecture decision records
 ```
 
 ## Data model
@@ -357,7 +355,6 @@ conventions pinned to one version in `go.mod` and noted in the README.
 
 ## Risks
 
-- **Go slows early progress.** Record an ADR and move to TypeScript if it blocks.
 - **Strategy C splices badly.** Measure garbled and duplicated output and report it honestly.
 - **GenAI telemetry conventions are still changing.** Pin the version.
 - **Byte-length estimate over-reserves heavily for non-English text.** Accepted: it is
