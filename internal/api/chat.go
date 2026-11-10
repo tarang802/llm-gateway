@@ -156,7 +156,8 @@ const (
 
 // chatTrace carries what the chat span needs from deep in the handler.
 type chatTrace struct {
-	errType string // upstream error type of a failed proxied request
+	errType   string // upstream error type of a failed proxied request
+	requestID string // ledger request ID, when the request was budgeted
 }
 
 type chatTraceKey struct{}
@@ -370,6 +371,9 @@ func (s *server) serveBudgeted(w http.ResponseWriter, r *http.Request, req upstr
 		return outUnavailable
 	}
 	s.deps.Metrics.Budget("reserved", amount)
+	if ct, ok := r.Context().Value(chatTraceKey{}).(*chatTrace); ok {
+		ct.requestID = res.RequestID.String()
+	}
 
 	// A restart or continuation grows this request's reservation first.
 	extend := proxy.WithExtend(func(ctx context.Context, extra int64) error {
@@ -451,12 +455,13 @@ func (s *server) serveStream(w http.ResponseWriter, r *http.Request, req upstrea
 	case out.Err == nil:
 		sink.done()
 	case out.Flushed == 0 && !sink.started:
-		s.writeOutcomeError(w, out)
+		s.writeOutcomeError(w, r, out)
 	case errors.Is(out.Err, stream.ErrSlowClient):
 		abortConn(w)
 	default:
 		if _, typ, ok := upstreamError(out.ErrKind); ok {
-			sink.errorFrame(typ, out.Err.Error())
+			s.logUpstreamError(r, out, typ)
+			sink.errorFrame(typ, upstreamClientMessage(typ, out.Err))
 		}
 	}
 	return out
@@ -480,7 +485,7 @@ func (s *server) serveBuffered(w http.ResponseWriter, r *http.Request, req upstr
 	sink := &bufferSink{}
 	out := s.deps.Proxy.Serve(r.Context(), req, sink, opts...)
 	if out.Err != nil {
-		s.writeOutcomeError(w, out)
+		s.writeOutcomeError(w, r, out)
 		return out
 	}
 	var u upstream.Usage
@@ -509,7 +514,7 @@ func (s *server) serveBuffered(w http.ResponseWriter, r *http.Request, req upstr
 }
 
 // writeOutcomeError reports a failure before anything reached the client.
-func (s *server) writeOutcomeError(w http.ResponseWriter, out proxy.Outcome) {
+func (s *server) writeOutcomeError(w http.ResponseWriter, r *http.Request, out proxy.Outcome) {
 	if errors.Is(out.Err, router.ErrUnknownModel) {
 		writeError(w, http.StatusBadRequest, "model_not_found", "no deployment serves the requested model")
 		return
@@ -522,7 +527,24 @@ func (s *server) writeOutcomeError(w http.ResponseWriter, out proxy.Outcome) {
 	if !ok {
 		return // client is gone; nothing to write
 	}
-	writeError(w, status, typ, out.Err.Error())
+	s.logUpstreamError(r, out, typ)
+	writeError(w, status, typ, upstreamClientMessage(typ, out.Err))
+}
+
+// logUpstreamError records the full upstream error, which the client only
+// sees as a fixed message.
+func (s *server) logUpstreamError(r *http.Request, out proxy.Outcome, typ string) {
+	attrs := []any{"type", typ, "deployments", strings.Join(out.Deployments, ","), "attempts", out.Attempts, "err", out.Err}
+	if ct, ok := r.Context().Value(chatTraceKey{}).(*chatTrace); ok && ct.requestID != "" {
+		attrs = append(attrs, "request_id", ct.requestID)
+	}
+	if t, ok := TenantFrom(r.Context()); ok {
+		attrs = append(attrs, "tenant", t.ID)
+	}
+	if sc := trace.SpanContextFromContext(r.Context()); sc.HasTraceID() {
+		attrs = append(attrs, "trace_id", sc.TraceID().String())
+	}
+	slog.Warn("upstream request failed", attrs...)
 }
 
 func randomID() string {
