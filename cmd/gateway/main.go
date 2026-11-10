@@ -94,7 +94,15 @@ func run(log *slog.Logger) error {
 
 	// No overall client timeout: streams are long-lived and bounded by the
 	// per-stream first-byte and idle timeouts instead.
-	client := upstream.NewClient(&http.Client{}, settings.FirstByteTimeout, settings.IdleTimeout)
+	// Keep idle upstream connections for reuse. The default of two per host
+	// makes every stream beyond the second open and later close its own
+	// connection, which adds a TCP handshake per request and, at a few
+	// hundred requests per second, fills the host's ephemeral ports with
+	// TIME_WAIT sockets.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 1024
+	tr.MaxIdleConnsPerHost = 256
+	client := upstream.NewClient(&http.Client{Transport: tr}, settings.FirstByteTimeout, settings.IdleTimeout)
 	policy := router.Weighted
 	if settings.Routing == "ewma" {
 		policy = router.EWMA
