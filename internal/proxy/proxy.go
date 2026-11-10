@@ -264,7 +264,10 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 		if out.Err != nil {
 			typ := out.ErrKind.String()
 			span.SetAttributes(attrErrorType.String(typ))
-			span.SetStatus(codes.Error, typ)
+			// An attempt the client walked away from did not fail.
+			if !out.ClientGone {
+				span.SetStatus(codes.Error, typ)
+			}
 		}
 		span.End()
 	}()

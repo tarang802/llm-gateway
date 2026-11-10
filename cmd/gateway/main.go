@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -66,7 +67,11 @@ func run(log *slog.Logger) error {
 		}
 	}()
 	if otlpEndpoint != "" {
-		log.Info("tracing enabled", "otlp_endpoint", otlpEndpoint)
+		ep := "(unparseable)"
+		if u, err := url.Parse(otlpEndpoint); err == nil {
+			ep = u.Redacted()
+		}
+		log.Info("tracing enabled", "otlp_endpoint", ep)
 	}
 
 	if settings.DatabaseURL == "" {

@@ -178,9 +178,12 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 }
 
 // endChatSpan records the request outcome on span and ends it: "ok",
-// "client_cancel", or an error type, in which case the status is Error. A
-// failed upstream request reports its upstream error type (upstream_timeout,
-// ...); anything else reports its requests-metric outcome.
+// "client_cancel", or an error type. A failed upstream request reports its
+// upstream error type (upstream_timeout, ...); anything else reports its
+// requests-metric outcome. Only server-side failures set status Error;
+// requests refused for the client's own reasons (auth, rate limit, budget,
+// duplicate key, bad request) leave it Unset, as the HTTP conventions do
+// for 4xx.
 func endChatSpan(span trace.Span, outcome, errType string) {
 	o := outcome
 	switch {
@@ -190,7 +193,11 @@ func endChatSpan(span trace.Span, outcome, errType string) {
 		o = errType
 	}
 	span.SetAttributes(attrOutcome.String(o))
-	if outcome != outOK && outcome != outClientGone {
+	switch outcome {
+	case outOK, outClientGone:
+	case outUnauthorized, outRateLimited, outBudgetExceed, outDuplicate, outClientError:
+		span.SetAttributes(attrErrorType.String(o))
+	default:
 		span.SetAttributes(attrErrorType.String(o))
 		span.SetStatus(codes.Error, o)
 	}

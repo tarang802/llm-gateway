@@ -196,8 +196,39 @@ func TestSpanClientCancel(t *testing.T) {
 	if v, _ := attr(chat, "gateway.outcome"); v.AsString() != "client_cancel" {
 		t.Fatalf("outcome = %q", v.AsString())
 	}
-	if n := len(spansNamed(sr.Ended(), "attempt")); n != 1 {
+	attempts := spansNamed(sr.Ended(), "attempt")
+	if n := len(attempts); n != 1 {
 		t.Fatalf("%d attempt spans", n)
+	}
+	if c := attempts[0].Status().Code; c == codes.Error {
+		t.Errorf("attempt cut short by the client has status Error, want Unset")
+	}
+}
+
+// TestSpanClientRejectionNotError: requests refused for the client's own
+// reasons record their outcome but leave the server span's status Unset, as
+// the OpenTelemetry HTTP conventions do for 4xx.
+func TestSpanClientRejectionNotError(t *testing.T) {
+	_, u := startFake(t, fakeprovider.Options{})
+	gw, sr := tracedGateway(t, []config.Deployment{
+		{Name: "a", Adapter: "openai", BaseURL: u, Model: "gpt-small", UpstreamModel: "gpt-small", Weight: 1, MaxContext: 1000},
+	})
+	resp, err := postAuth(gw.URL, streamBody, "Bearer wrong")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	eventually(t, 3*time.Second, "chat span to end", func() bool { return len(spansNamed(sr.Ended(), "chat")) == 1 })
+	chat := spansNamed(sr.Ended(), "chat")[0]
+	if v, _ := attr(chat, "gateway.outcome"); v.AsString() != "unauthorized" {
+		t.Fatalf("outcome = %q", v.AsString())
+	}
+	if c := chat.Status().Code; c != codes.Unset {
+		t.Errorf("chat status %v, want Unset", chat.Status())
 	}
 }
 
