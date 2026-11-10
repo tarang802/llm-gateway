@@ -35,13 +35,41 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # Service containers take no command, and the image's default already
+      # listens on 0.0.0.0, so the redis proxy is created through the API
+      # below instead of from deploy/toxiproxy.json.
+      toxiproxy:
+        image: ghcr.io/shopify/toxiproxy:2.13.0
+        ports:
+          - 8474:8474
+          - 26379:26379
     env:
-      REDIS_URL: redis://localhost:6379
-      DATABASE_URL: postgres://gateway:gateway@localhost:5432/gateway?sslmode=disable
+      # IP literals, not localhost: a DNS lookup inside the limiter's 200 ms
+      # budget can time out under -race.
+      REDIS_URL: redis://127.0.0.1:6379/0
+      DATABASE_URL: postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable
+      TOXIPROXY_URL: http://127.0.0.1:8474
+      TOXIPROXY_REDIS_ADDR: 127.0.0.1:26379
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Wait for Toxiproxy
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8474/version && exit 0
+            sleep 1
+          done
+          echo "toxiproxy did not start" >&2
+          exit 1
+      # Same proxy as deploy/toxiproxy.json. Services share a network on which
+      # each one's hostname is its key, so the upstream is redis:6379.
+      - name: Create the Toxiproxy redis proxy
+        run: |
+          curl -sf -X POST http://127.0.0.1:8474/proxies \
+            -H 'Content-Type: application/json' \
+            -d '{"name":"redis","listen":"0.0.0.0:26379","upstream":"redis:6379","enabled":true}'
+      - run: go vet -tags integration ./...
       # -p 1: integration packages share one Redis DB and flush it per test.
       - run: go test -race -p 1 -tags integration ./...
