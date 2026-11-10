@@ -34,7 +34,11 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const maxBodyBytes = 1 << 20
+const (
+	maxBodyBytes = 1 << 20
+	// maxIdempotencyKey keeps keys well inside Postgres's btree row limit.
+	maxIdempotencyKey = 255
+)
 
 // sseSink writes each chunk as one flushed SSE data frame.
 type sseSink struct {
@@ -280,6 +284,11 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) string {
 	span.SetAttributes(semconv.GenAIRequestModel(req.Model))
 	if len(req.Messages) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request", "messages must not be empty")
+		return outClientError
+	}
+	if len(r.Header.Get("Idempotency-Key")) > maxIdempotencyKey {
+		writeError(w, http.StatusBadRequest, "invalid_idempotency_key",
+			fmt.Sprintf("Idempotency-Key must be at most %d bytes", maxIdempotencyKey))
 		return outClientError
 	}
 

@@ -172,11 +172,7 @@ func run(log *slog.Logger) error {
 		MetricsHandler: promhttp.HandlerFor(reg, promhttp.HandlerOpts{}),
 	})
 
-	srv := &http.Server{
-		Addr:              settings.ListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := newHTTPServer(settings.ListenAddr, handler)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -205,4 +201,17 @@ func run(log *slog.Logger) error {
 		log.Info("shut down")
 	}
 	return err
+}
+
+// newHTTPServer sets the client-side timeouts. There is deliberately no
+// ReadTimeout or WriteTimeout: net/http cancels the request context when a
+// ReadTimeout expires, which would cut long streams. Slow readers are
+// handled per chunk by WRITE_TIMEOUT instead.
+func newHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second, // idle keep-alive connections
+	}
 }

@@ -68,6 +68,14 @@ func (s Secret) MarshalText() ([]byte, error) { return []byte(s.mask()), nil }
 // MarshalYAML implements yaml.Marshaler.
 func (s Secret) MarshalYAML() (any, error) { return s.mask(), nil }
 
+// Bounds on deployment numbers. With both at their maximum, one request costs
+// at most 2 × 10^7 × 10^9 / 1000 = 2 × 10^13 micro-USD, far below int64's
+// limit, so no cost computation can overflow.
+const (
+	MaxPrice        int64 = 1_000_000_000 // micro-USD per 1,000 tokens ($1,000)
+	MaxContextLimit       = 10_000_000    // tokens
+)
+
 type file struct {
 	Deployments []Deployment `yaml:"deployments"`
 }
@@ -100,14 +108,14 @@ func Load(path string) ([]Deployment, error) {
 		if d.Weight <= 0 {
 			return nil, fmt.Errorf("deployment %q: weight must be > 0", d.Name)
 		}
-		if d.PriceIn < 0 {
-			return nil, fmt.Errorf("deployment %q: price_in must be >= 0", d.Name)
+		if d.PriceIn < 0 || d.PriceIn > MaxPrice {
+			return nil, fmt.Errorf("deployment %q: price_in must be between 0 and %d", d.Name, MaxPrice)
 		}
-		if d.PriceOut < 0 {
-			return nil, fmt.Errorf("deployment %q: price_out must be >= 0", d.Name)
+		if d.PriceOut < 0 || d.PriceOut > MaxPrice {
+			return nil, fmt.Errorf("deployment %q: price_out must be between 0 and %d", d.Name, MaxPrice)
 		}
-		if d.MaxContext <= 0 {
-			return nil, fmt.Errorf("deployment %q: max_context must be > 0", d.Name)
+		if d.MaxContext <= 0 || d.MaxContext > MaxContextLimit {
+			return nil, fmt.Errorf("deployment %q: max_context must be between 1 and %d", d.Name, MaxContextLimit)
 		}
 		if d.UpstreamModel == "" {
 			d.UpstreamModel = d.Model

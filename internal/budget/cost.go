@@ -60,7 +60,17 @@ func MaxCost(d config.Deployment, inputTokens, maxTokens int) int64 {
 	return cost(d, inputTokens, maxTokens)
 }
 
-// Actual is what usage costs on d, by the same formula as MaxCost.
+// Actual is what usage costs on d, by the same formula as MaxCost. Usage is
+// provider-reported, so each count is clamped to [0, d.MaxContext] first: a
+// negative count cannot refund money, and an absurd one cannot overflow.
 func Actual(d config.Deployment, u upstream.Usage) int64 {
-	return cost(d, u.PromptTokens, u.CompletionTokens)
+	return cost(d, clampTokens(u.PromptTokens, d.MaxContext), clampTokens(u.CompletionTokens, d.MaxContext))
+}
+
+func clampTokens(n, maxContext int) int {
+	n = max(n, 0)
+	if maxContext > 0 {
+		n = min(n, maxContext)
+	}
+	return n
 }

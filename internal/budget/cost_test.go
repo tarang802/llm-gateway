@@ -116,3 +116,17 @@ func TestEstimateUpperBound(t *testing.T) {
 		}
 	}
 }
+
+func TestActualClampsUsage(t *testing.T) {
+	d := config.Deployment{PriceIn: 1000, PriceOut: 2000, MaxContext: 100}
+	if got := budget.Actual(d, upstream.Usage{PromptTokens: -50, CompletionTokens: -1 << 40}); got != 0 {
+		t.Fatalf("negative usage: Actual = %d, want 0", got)
+	}
+	// Absurd counts are capped at the context size, so they cannot overflow.
+	if got := budget.Actual(d, upstream.Usage{PromptTokens: 1 << 62, CompletionTokens: 1 << 62}); got != 100*1+100*2 {
+		t.Fatalf("huge usage: Actual = %d, want %d", got, 300)
+	}
+	if got := budget.Actual(d, upstream.Usage{PromptTokens: 10, CompletionTokens: 20}); got != 10+40 {
+		t.Fatalf("normal usage: Actual = %d, want 50", got)
+	}
+}

@@ -355,3 +355,29 @@ func TestAuthBackendDown503(t *testing.T) {
 		t.Fatalf("status %d, want 503 auth_unavailable", resp.StatusCode)
 	}
 }
+
+func TestIdempotencyKeyTooLong(t *testing.T) {
+	gw := newGateway(t, fakeprovider.Options{})
+	send := func(key string) *http.Response {
+		req, _ := http.NewRequest("POST", gw.URL+"/v1/chat/completions", strings.NewReader(streamBody))
+		req.Header.Set("Authorization", "Bearer "+testKey)
+		req.Header.Set("Idempotency-Key", key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+	resp := send(strings.Repeat("k", 256))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("256-byte key: status %d, want 400", resp.StatusCode)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(b), `"invalid_idempotency_key"`) {
+		t.Fatalf("body = %s", b)
+	}
+	if resp := send(strings.Repeat("k", 255)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("255-byte key: status %d, want 200", resp.StatusCode)
+	}
+}

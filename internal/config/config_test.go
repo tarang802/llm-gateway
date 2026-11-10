@@ -50,6 +50,9 @@ func TestLoadRejects(t *testing.T) {
 		{"duplicate name", dup, "name"},
 		{"zero max_context", entry("a", "openai", "1", "1", "1", "0"), "max_context"},
 		{"unknown adapter", entry("a", "anthropic", "1", "1", "1", "100"), "adapter"},
+		{"huge max_context", entry("a", "openai", "1", "1", "1", "10000001"), "max_context"},
+		{"huge price_in", entry("a", "openai", "1", "1000000001", "1", "100"), "price_in"},
+		{"huge price_out", entry("a", "openai", "1", "1", "1000000001", "100"), "price_out"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
