@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -106,6 +107,7 @@ func Redis(t *testing.T) *redis.Client {
 		t.Fatalf("parse REDIS_URL: %v", err)
 	}
 	opt.MaxRetries = -1 // budget refunds are INCRBY: a retried command could apply twice
+	opt.ContextTimeoutEnabled = true
 	c := redis.NewClient(opt)
 	ctx := context.Background()
 	if err := c.FlushDB(ctx).Err(); err != nil {
@@ -120,8 +122,8 @@ func Redis(t *testing.T) *redis.Client {
 }
 
 // RedisVia returns a client for addr (for example the Toxiproxy listener) with
-// the DB and credentials of REDIS_URL and no command retries. It flushes
-// nothing.
+// the DB and credentials of REDIS_URL, no command retries and context
+// deadlines enforced on the socket. It flushes nothing.
 func RedisVia(t *testing.T, addr string) *redis.Client {
 	t.Helper()
 	opt, err := redis.ParseURL(env(t, "REDIS_URL"))
@@ -130,6 +132,7 @@ func RedisVia(t *testing.T, addr string) *redis.Client {
 	}
 	opt.Addr = addr
 	opt.MaxRetries = -1
+	opt.ContextTimeoutEnabled = true
 	c := redis.NewClient(opt)
 	t.Cleanup(func() { c.Close() })
 	return c
@@ -188,4 +191,47 @@ func (x *Toxi) Enable(proxy string) {
 		x.t.Fatalf("enable proxy: %v", err)
 	}
 	delete(x.onDisable, proxy)
+}
+
+// ToxiproxyRedisAddr returns TOXIPROXY_REDIS_ADDR, the Toxiproxy listener in
+// front of Redis.
+func ToxiproxyRedisAddr(t *testing.T) string {
+	t.Helper()
+	return env(t, "TOXIPROXY_REDIS_ADDR")
+}
+
+// AddToxic adds a toxic of type typ (for example "timeout" or "latency") to
+// the downstream side of proxy, and removes it at cleanup. With type
+// "timeout" and {"timeout": 0}, data stops flowing on every connection, new
+// and established, until the toxic is removed: a hung Redis.
+func (x *Toxi) AddToxic(proxy, name, typ string, attrs map[string]any) {
+	x.t.Helper()
+	body, err := json.Marshal(map[string]any{"name": name, "type": typ, "stream": "downstream", "attributes": attrs})
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	resp, err := x.http.Post(x.base+"/proxies/"+url.PathEscape(proxy)+"/toxics", "application/json", bytes.NewReader(body))
+	if err != nil {
+		x.t.Fatalf("add toxic: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		x.t.Fatalf("add toxic %s to %s: status %d", name, proxy, resp.StatusCode)
+	}
+	x.t.Cleanup(func() { x.RemoveToxic(proxy, name) })
+}
+
+// RemoveToxic deletes a toxic; a missing toxic is not an error.
+func (x *Toxi) RemoveToxic(proxy, name string) {
+	req, err := http.NewRequest(http.MethodDelete, x.base+"/proxies/"+url.PathEscape(proxy)+"/toxics/"+url.PathEscape(name), nil)
+	if err != nil {
+		x.t.Errorf("remove toxic: %v", err)
+		return
+	}
+	resp, err := x.http.Do(req)
+	if err != nil {
+		x.t.Errorf("remove toxic: %v", err)
+		return
+	}
+	resp.Body.Close()
 }

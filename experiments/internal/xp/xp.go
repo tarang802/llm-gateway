@@ -230,6 +230,7 @@ func Redis(addr string) (*redis.Client, error) {
 		opt.Addr = addr
 	}
 	opt.MaxRetries = -1
+	opt.ContextTimeoutEnabled = true
 	opt.PoolSize = 256
 	return redis.NewClient(opt), nil
 }

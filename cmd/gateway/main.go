@@ -91,8 +91,21 @@ func run(log *slog.Logger) error {
 		return fmt.Errorf("REDIS_URL: %w", err)
 	}
 	ropt.MaxRetries = -1 // fail fast: the limiter's mode decides what an outage means
+	// Without this go-redis ignores context deadlines on an established
+	// connection and waits its 3 s ReadTimeout on a hung Redis.
+	ropt.ContextTimeoutEnabled = true
+	// Keep a few connections open so a burst after startup does not dial
+	// (and resolve DNS) inside the limiter's 200 ms budget.
+	ropt.MinIdleConns = 16
 	rdb := redis.NewClient(ropt)
 	defer rdb.Close()
+	pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := rdb.Ping(pctx).Err(); err != nil {
+		// Not fatal: the limiter mode and the budget's fail-closed path
+		// decide what an outage means.
+		log.Warn("redis not reachable at startup", "err", err)
+	}
+	pcancel()
 	mode, err := limiter.ParseMode(settings.LimiterMode)
 	if err != nil {
 		return err

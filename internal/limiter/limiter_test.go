@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -176,13 +175,7 @@ func TestAgainstOracle(t *testing.T) {
 func toxiClient(t *testing.T) *redis.Client {
 	t.Helper()
 	_ = testenv.Redis(t) // validates env and flushes
-	addr := os.Getenv("TOXIPROXY_REDIS_ADDR")
-	if addr == "" {
-		addr = "localhost:26379"
-	}
-	c := redis.NewClient(&redis.Options{Addr: addr})
-	t.Cleanup(func() { _ = c.Close() })
-	return c
+	return testenv.RedisVia(t, testenv.ToxiproxyRedisAddr(t))
 }
 
 func TestRedisDownModes(t *testing.T) {
@@ -278,5 +271,36 @@ func TestCallerCancelNotOutage(t *testing.T) {
 	d, err := l.Allow(ctx, "cancel", 60, 5)
 	if !errors.Is(err, context.Canceled) || d.Allowed {
 		t.Fatalf("got %+v, %v; want context.Canceled and not allowed", d, err)
+	}
+}
+
+// A Redis that accepts the connection but never answers must still be
+// detected within the limiter's own timeout, not the client's 3 s read
+// timeout.
+func TestHungRedisDecidesFast(t *testing.T) {
+	toxi := testenv.Toxiproxy(t)
+	ctx := context.Background()
+	rdb := toxiClient(t)
+	closed := limiter.New(rdb, limiter.FailClosed, 1)
+	open := limiter.New(rdb, limiter.FailOpen, 1)
+	if d, err := closed.Allow(ctx, "hung", 60, 3); err != nil || !d.Allowed {
+		t.Fatalf("healthy: %+v %v", d, err) // also warms an established connection
+	}
+
+	toxi.AddToxic("redis", "hang", "timeout", map[string]any{"timeout": 0})
+
+	t0 := time.Now()
+	if _, err := closed.Allow(ctx, "hung", 60, 3); !errors.Is(err, limiter.ErrUnavailable) {
+		t.Fatalf("fail_closed err = %v, want ErrUnavailable", err)
+	}
+	if el := time.Since(t0); el > 400*time.Millisecond {
+		t.Fatalf("fail_closed decided after %v, want about 200ms", el)
+	}
+	t0 = time.Now()
+	if d, err := open.Allow(ctx, "hung", 60, 3); err != nil || !d.Degraded {
+		t.Fatalf("fail_open: %+v %v", d, err)
+	}
+	if el := time.Since(t0); el > 400*time.Millisecond {
+		t.Fatalf("fail_open decided after %v, want about 200ms", el)
 	}
 }

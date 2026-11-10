@@ -403,3 +403,40 @@ func TestRebuildUnderLoad(t *testing.T) {
 	}
 	e.consistent(t, tn.ID, budgetMicro-settled)
 }
+
+// A hung Redis must fail a reservation quickly and give its Postgres
+// connection back, instead of holding the transaction for the client's 3 s
+// read timeout while other requests queue for the pool.
+func TestReserveFailsFastOnHungRedis(t *testing.T) {
+	toxi := testenv.Toxiproxy(t)
+	store := testenv.Postgres(t)
+	_ = testenv.Redis(t) // flush
+	rdb := testenv.RedisVia(t, testenv.ToxiproxyRedisAddr(t))
+	m := budget.NewManager(store, rdb, time.Minute, true)
+	tn, _ := testenv.Tenant(t, store, 1000, 60)
+	ctx := context.Background()
+	res, err := m.Reserve(ctx, req(tn.ID, "", 10)) // loads counters, warms the pool
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Release(ctx, res); err != nil {
+		t.Fatal(err)
+	}
+
+	toxi.AddToxic("redis", "hang", "timeout", map[string]any{"timeout": 0})
+
+	t0 := time.Now()
+	if _, err := m.Reserve(ctx, req(tn.ID, "", 10)); !errors.Is(err, budget.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	if el := time.Since(t0); el > time.Second {
+		t.Fatalf("reserve failed after %v, want about 500ms", el)
+	}
+	if n := store.Pool().Stat().AcquiredConns(); n != 0 {
+		t.Fatalf("%d Postgres connections still acquired", n)
+	}
+	var n int
+	if err := store.Pool().QueryRow(ctx, `select count(*) from ledger where status = 'reserved'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("reserved rows = %d, %v; want 0 (rolled back)", n, err)
+	}
+}

@@ -36,6 +36,9 @@ const (
 	// copies into Redis never straddles a half-applied change. It is distinct
 	// from the migration lock (7243001).
 	rebuildLockKey int64 = 7243002
+	// redisScriptTimeout bounds the admission script inside the reserve
+	// transaction. It needs a client with ContextTimeoutEnabled.
+	redisScriptTimeout = 500 * time.Millisecond
 )
 
 func budgetKey(tenant string) string { return "budget:" + tenant }
@@ -97,12 +100,17 @@ type Manager struct {
 // rdb must be built with Options.MaxRetries = -1 (no automatic retries):
 // refunds are INCRBY, which is not idempotent, so a client that re-sends a
 // command whose reply was lost could apply a refund twice and push Redis above
-// the ledger's truth, letting a tenant overspend. NewManager logs a warning
-// otherwise.
+// the ledger's truth, letting a tenant overspend. It should also set
+// ContextTimeoutEnabled, without which a hung Redis holds each reservation's
+// Postgres transaction for the client's ReadTimeout. NewManager logs a
+// warning for either.
 func NewManager(store *ledger.Store, rdb *redis.Client, ttl time.Duration, reservationOn bool) *Manager {
 	if rdb.Options().MaxRetries > 0 { // go-redis normalizes -1 to 0 and unset to 3
 		slog.Warn("budget: redis client retries commands (MaxRetries > 0 after normalization); a retried refund can be applied twice and leave the counter above the ledger. Set MaxRetries = -1",
 			"max_retries", rdb.Options().MaxRetries)
+	}
+	if !rdb.Options().ContextTimeoutEnabled {
+		slog.Warn("budget: redis client ignores context deadlines (ContextTimeoutEnabled = false); a hung Redis holds each reservation for the full ReadTimeout")
 	}
 	return &Manager{store: store, rdb: rdb, ttl: ttl, reservationOn: reservationOn, log: slog.Default()}
 }
@@ -350,7 +358,12 @@ func (m *Manager) admitTx(ctx context.Context, tenant string, amount int64, writ
 	if !m.reservationOn {
 		script, args = checkScript, nil
 	}
-	res, err := script.Run(nctx, m.rdb, []string{budgetKey(tenant), genKey}, args...).Int64()
+	// Bound the script so a hung Redis cannot hold this transaction and its
+	// pooled connection. A timeout is handled like any Redis error: roll back,
+	// with Redis possibly decremented (low, so conservative).
+	sctx, cancel := context.WithTimeout(nctx, redisScriptTimeout)
+	res, err := script.Run(sctx, m.rdb, []string{budgetKey(tenant), genKey}, args...).Int64()
+	cancel()
 	if err != nil {
 		return unavailable(err)
 	}
