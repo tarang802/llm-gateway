@@ -151,11 +151,19 @@ Everything else is an environment variable:
 | `OTEL_SERVICE_NAME` | `llm-gateway` | `service.name` on exported spans. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | (empty) | Headers for the OTLP exporter, e.g. `authorization=Bearer <token>` for a hosted collector (read by the OpenTelemetry SDK). |
 | `OTEL_RESOURCE_ATTRIBUTES` | (empty) | Extra resource attributes on every span, e.g. `deployment.environment=prod` (read by the OpenTelemetry SDK). |
+| `BREAKER_WINDOW` | `10s` | Rolling window over which a deployment's failure ratio is measured. |
+| `BREAKER_MIN_REQUESTS` | `5` | Requests the window must hold before the failure ratio can open the breaker. |
+| `BREAKER_FAILURE_RATIO` | `0.5` | Failure ratio, in (0, 1], that opens the breaker. A 429 opens it immediately. |
+| `BREAKER_COOLDOWN` | `10s` | First open period; it doubles after each failed recovery. |
+| `BREAKER_MAX_COOLDOWN` | `2m` | Cap on the open period. Must be at least `BREAKER_COOLDOWN`. |
+| `BREAKER_PROBES` | `3` | Half-open probes admitted after the cooldown; all must succeed to close. |
 
-The circuit breaker uses fixed defaults: opens at ≥50% failures over at least 5
-requests in a 10s window (or immediately on a 429), 10s cooldown doubling to a
-2 minute cap, 3 half-open probes. Retry backoff is full jitter, base 50 ms, cap
-1 s.
+Each deployment has its own circuit breaker, tuned with the `BREAKER_*`
+variables above. The defaults suit low error rates; when two or more
+deployments fail at 30% or more each, they trip on early noise and recovery
+stalls (see the fallback results below). Raising `BREAKER_MIN_REQUESTS` and
+`BREAKER_FAILURE_RATIO`, or lowering `BREAKER_PROBES`, keeps fallback working
+under heavier faults. Retry backoff is full jitter, base 50 ms, cap 1 s.
 
 ## Failover strategies
 

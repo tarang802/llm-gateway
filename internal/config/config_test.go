@@ -75,7 +75,8 @@ func TestFromEnvDefaults(t *testing.T) {
 	for _, k := range []string{"GATEWAY_LISTEN", "REDIS_URL", "DATABASE_URL", "ADMIN_TOKEN", "DEPLOYMENTS",
 		"FAILOVER_STRATEGY", "HOLD_BACK_N", "STREAM_CHAN_SIZE", "GATEWAY_INSTANCES", "WRITE_TIMEOUT",
 		"FIRST_BYTE_TIMEOUT", "IDLE_TIMEOUT", "RESERVATION_TTL", "LIMITER_MODE", "BUDGET_RESERVATION",
-		"RETRY_RATIO", "RETRY_FLOOR", "ROUTING"} {
+		"RETRY_RATIO", "RETRY_FLOOR", "ROUTING", "BREAKER_WINDOW", "BREAKER_MIN_REQUESTS",
+		"BREAKER_FAILURE_RATIO", "BREAKER_COOLDOWN", "BREAKER_MAX_COOLDOWN", "BREAKER_PROBES"} {
 		t.Setenv(k, "")
 		os.Unsetenv(k)
 	}
@@ -97,6 +98,44 @@ func TestFromEnvDefaults(t *testing.T) {
 	}
 	if s.HoldBackN != 8 || s.RetryRatio != 0.2 || s.RetryFloor != 3 {
 		t.Fatalf("unexpected defaults: %+v", s)
+	}
+	want := Breaker{Window: 10 * time.Second, MinRequests: 5, FailureRatio: 0.5,
+		Cooldown: 10 * time.Second, MaxCooldown: 2 * time.Minute, Probes: 3}
+	if s.Breaker != want {
+		t.Fatalf("Breaker defaults = %+v, want %+v", s.Breaker, want)
+	}
+}
+
+func TestFromEnvBreaker(t *testing.T) {
+	t.Setenv("BREAKER_WINDOW", "30s")
+	t.Setenv("BREAKER_MIN_REQUESTS", "20")
+	t.Setenv("BREAKER_FAILURE_RATIO", "0.8")
+	t.Setenv("BREAKER_COOLDOWN", "5s")
+	t.Setenv("BREAKER_MAX_COOLDOWN", "1m")
+	t.Setenv("BREAKER_PROBES", "1")
+	s, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Breaker{Window: 30 * time.Second, MinRequests: 20, FailureRatio: 0.8,
+		Cooldown: 5 * time.Second, MaxCooldown: time.Minute, Probes: 1}
+	if s.Breaker != want {
+		t.Fatalf("Breaker = %+v, want %+v", s.Breaker, want)
+	}
+
+	for k, bad := range map[string]string{
+		"BREAKER_FAILURE_RATIO": "1.5",
+		"BREAKER_MIN_REQUESTS":  "0",
+		"BREAKER_PROBES":        "-1",
+		"BREAKER_WINDOW":        "0s",
+		"BREAKER_MAX_COOLDOWN":  "1s", // below BREAKER_COOLDOWN
+	} {
+		t.Run(k, func(t *testing.T) {
+			t.Setenv(k, bad)
+			if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), k) {
+				t.Fatalf("%s=%s: want %s error, got %v", k, bad, k, err)
+			}
+		})
 	}
 }
 

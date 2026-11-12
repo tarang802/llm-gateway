@@ -145,7 +145,7 @@ func run(log *slog.Logger) error {
 	if settings.Routing == "ewma" {
 		policy = router.EWMA
 	}
-	rt := router.New(deployments, func() *breaker.Breaker { return breaker.New(breaker.Config{}, time.Now) },
+	rt := router.New(deployments, func() *breaker.Breaker { return breaker.New(breakerConfig(settings.Breaker), time.Now) },
 		rand.New(rand.NewSource(time.Now().UnixNano())), policy)
 	overrides := make(map[string]proxy.Strategy, len(settings.FailoverOverrides))
 	for model, st := range settings.FailoverOverrides {
@@ -213,5 +213,16 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second, // idle keep-alive connections
+	}
+}
+
+func breakerConfig(b config.Breaker) breaker.Config {
+	return breaker.Config{
+		Window:       b.Window,
+		MinRequests:  b.MinRequests,
+		FailureRatio: b.FailureRatio,
+		Cooldown:     b.Cooldown,
+		MaxCooldown:  b.MaxCooldown,
+		Probes:       b.Probes,
 	}
 }

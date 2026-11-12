@@ -143,6 +143,17 @@ type Settings struct {
 	RetryRatio                                                     float64
 	RetryFloor                                                     int
 	Routing                                                        string // "weighted" | "ewma"
+	Breaker                                                        Breaker
+}
+
+// Breaker tunes the per-deployment circuit breakers (BREAKER_* variables).
+type Breaker struct {
+	Window       time.Duration // rolling failure window
+	MinRequests  int           // requests in the window before the ratio applies
+	FailureRatio float64       // failures / requests that opens the breaker, in (0, 1]
+	Cooldown     time.Duration // first open period; doubles on each failed recovery
+	MaxCooldown  time.Duration // cap on the open period
+	Probes       int           // half-open probes; all must succeed to close
 }
 
 // FromEnv builds Settings from environment variables, applying defaults.
@@ -227,6 +238,14 @@ func FromEnv() (Settings, error) {
 		RetryRatio:       flt("RETRY_RATIO", 0.2),
 		RetryFloor:       num("RETRY_FLOOR", 3),
 		Routing:          str("ROUTING", "weighted"),
+		Breaker: Breaker{
+			Window:       dur("BREAKER_WINDOW", 10*time.Second),
+			MinRequests:  num("BREAKER_MIN_REQUESTS", 5),
+			FailureRatio: flt("BREAKER_FAILURE_RATIO", 0.5),
+			Cooldown:     dur("BREAKER_COOLDOWN", 10*time.Second),
+			MaxCooldown:  dur("BREAKER_MAX_COOLDOWN", 2*time.Minute),
+			Probes:       num("BREAKER_PROBES", 3),
+		},
 	}
 	if err != nil {
 		return Settings{}, err
@@ -255,6 +274,9 @@ func FromEnv() (Settings, error) {
 	if s.Instances <= 0 {
 		return Settings{}, fmt.Errorf("GATEWAY_INSTANCES: must be > 0")
 	}
+	if err := s.Breaker.validate(); err != nil {
+		return Settings{}, err
+	}
 	return s, nil
 }
 
@@ -282,4 +304,22 @@ func parseOverrides(v string) (map[string]string, error) {
 		out[model] = st
 	}
 	return out, nil
+}
+
+func (b Breaker) validate() error {
+	switch {
+	case b.Window <= 0:
+		return fmt.Errorf("BREAKER_WINDOW: must be > 0")
+	case b.MinRequests <= 0:
+		return fmt.Errorf("BREAKER_MIN_REQUESTS: must be > 0")
+	case b.FailureRatio <= 0 || b.FailureRatio > 1:
+		return fmt.Errorf("BREAKER_FAILURE_RATIO: must be in (0, 1]")
+	case b.Cooldown <= 0:
+		return fmt.Errorf("BREAKER_COOLDOWN: must be > 0")
+	case b.MaxCooldown < b.Cooldown:
+		return fmt.Errorf("BREAKER_MAX_COOLDOWN: must be >= BREAKER_COOLDOWN")
+	case b.Probes <= 0:
+		return fmt.Errorf("BREAKER_PROBES: must be > 0")
+	}
+	return nil
 }
