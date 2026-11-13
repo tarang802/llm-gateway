@@ -40,7 +40,8 @@ type Deps struct {
 	Router       *router.Router
 	AdminToken   string        // bearer token for /admin; empty disables it
 	WriteTimeout time.Duration // per-chunk client write deadline
-	// Health checks the dependencies /healthz reports; nil answers a plain ok.
+	// Health checks the dependencies /readyz and /healthz report; nil answers
+	// a plain ok.
 	Health *HealthChecks
 	// Metrics records request-level metrics; nil records nothing.
 	Metrics *metrics.Metrics
@@ -63,7 +64,9 @@ func NewServer(deps Deps) http.Handler {
 	s := &server{deps: deps}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
-	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /livez", s.handleLive)
+	mux.HandleFunc("GET /readyz", s.handleHealth)
+	mux.HandleFunc("GET /healthz", s.handleHealth) // same as /readyz
 	mux.HandleFunc("GET /admin/deployments", s.handleAdminDeployments)
 	if deps.MetricsHandler != nil {
 		mux.Handle("GET /metrics", deps.MetricsHandler)
@@ -81,6 +84,16 @@ type HealthChecks struct {
 // healthTimeout bounds each dependency check.
 const healthTimeout = time.Second
 
+// handleLive answers whether the process is serving. It checks no
+// dependency, so a Redis or Postgres outage does not get the process
+// restarted by a liveness probe.
+func (s *server) handleLive(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"status":"ok"}`))
+}
+
+// handleHealth answers whether the gateway can serve requests: 503 when
+// Redis or Postgres is unreachable.
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	h := s.deps.Health

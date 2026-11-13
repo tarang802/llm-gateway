@@ -145,7 +145,8 @@ All money is integer micro-USD (`int64`). No floating point touches money.
   - Failure before the stream starts: normal JSON error with status 400 / 401 / 402
     (budget) / 409 (idempotency) / 429 (rate limit) / 503 (no healthy deployment).
   - `stream: false` is supported by buffering the same pipeline into one JSON response.
-- `GET /healthz` — process liveness, plus Redis and Postgres reachability.
+- `GET /livez` — process liveness only.
+- `GET /readyz` (alias `/healthz`) — Redis and Postgres reachability; 503 when either is down.
 - `GET /metrics` — Prometheus.
 - `GET /admin/deployments` — each deployment's breaker state, weight, EWMA latency,
   recent error rate. Protected by a static `ADMIN_TOKEN` from the environment.

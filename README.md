@@ -96,7 +96,10 @@ against that deployment's breaker and is retried on another deployment.
 Send `Idempotency-Key: <key>` (at most 255 bytes) to make a request chargeable
 at most once.
 
-`GET /healthz` reports Redis and Postgres reachability, `GET /metrics` serves
+`GET /livez` answers 200 while the process is serving, without touching any
+dependency; use it for liveness probes. `GET /readyz` (also served as
+`/healthz`) reports Redis and Postgres reachability and answers 503 when
+either is down; use it for readiness probes. `GET /metrics` serves
 Prometheus metrics, and `GET /admin/deployments` (with
 `Authorization: Bearer $ADMIN_TOKEN`) shows each deployment's breaker state,
 weight and latency. See [`deployments.example.yaml`](deployments.example.yaml)

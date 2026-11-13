@@ -159,3 +159,27 @@ func TestMetricsExposed(t *testing.T) {
 		}
 	}
 }
+
+// TestLivezIgnoresDependencies: liveness must stay 200 when Redis or
+// Postgres is down, or an orchestrator would restart healthy processes.
+func TestLivezIgnoresDependencies(t *testing.T) {
+	bad := func(context.Context) error { return errors.New("boom") }
+	gw := healthGateway(t, &api.HealthChecks{Redis: bad, Postgres: bad})
+	code, body := get(t, gw.URL+"/livez")
+	if code != 200 || body != `{"status":"ok"}` {
+		t.Fatalf("livez: got %d %s", code, body)
+	}
+}
+
+// TestReadyzReportsDependencies: readiness is what /healthz reports.
+func TestReadyzReportsDependencies(t *testing.T) {
+	ok := func(context.Context) error { return nil }
+	bad := func(context.Context) error { return errors.New("boom") }
+	gw := healthGateway(t, &api.HealthChecks{Redis: bad, Postgres: ok})
+	for _, path := range []string{"/readyz", "/healthz"} {
+		code, body := get(t, gw.URL+path)
+		if code != 503 || body != `{"redis":"down","postgres":"ok"}` {
+			t.Fatalf("%s: got %d %s", path, code, body)
+		}
+	}
+}
