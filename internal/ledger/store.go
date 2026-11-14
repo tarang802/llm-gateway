@@ -188,6 +188,33 @@ func (s *Store) CreateTenant(ctx context.Context, t Tenant, apiKey string) error
 	return err
 }
 
+// SetBudget replaces a tenant's budget. ErrNotFound if there is no such
+// tenant. Callers that run beside a gateway use budget.SetBudget, which also
+// refreshes the gateway's cached counter.
+func (s *Store) SetBudget(ctx context.Context, id string, budgetMicroUSD int64) error {
+	tag, err := s.q.Exec(ctx, `update tenants set budget_micro_usd = $2 where id = $1`, id, budgetMicroUSD)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RotateKey replaces a tenant's API key with apiKey, storing its sha256.
+// ErrNotFound if there is no such tenant.
+func (s *Store) RotateKey(ctx context.Context, id, apiKey string) error {
+	tag, err := s.q.Exec(ctx, `update tenants set api_key_hash = $2 where id = $1`, id, HashKey(apiKey))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // TenantByKeyHash looks a tenant up by the sha256 of its API key.
 func (s *Store) TenantByKeyHash(ctx context.Context, hash []byte) (Tenant, error) {
 	var t Tenant

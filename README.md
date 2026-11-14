@@ -292,8 +292,11 @@ All numbers below come from the committed results files, produced by
 
 - One dialect: OpenAI chat-completions SSE, upstream and downstream. No
   translation to other provider APIs.
-- No admin UI and no tenant management API; `cmd/gateway-admin` creates
-  tenants.
+- No admin UI and no tenant management API. `cmd/gateway-admin` creates
+  tenants, changes a budget (`set-budget -id acme -budget 9000000`, needs
+  `REDIS_URL` as well as `DATABASE_URL`; running gateways apply it on the
+  tenant's next request) and replaces an API key (`rotate-key -id acme`; the
+  old key keeps working for up to 30 seconds while gateways still cache it).
 - No Redis-down cooldown: in `fail_open` / `local_fraction` every request
   still tries Redis first while it is down. That try is bounded at 200 ms,
   even on a Redis that accepts connections but never answers (the client
