@@ -95,7 +95,17 @@ func gatewayWrapped(t *testing.T, fp *fakeprovider.Provider, writeTimeout, upstr
 	if wrap != nil {
 		h = wrap(h)
 	}
-	gw := httptest.NewServer(h)
+	gw := httptest.NewUnstartedServer(h)
+	// Linux grows a socket's send buffer to 4MB by default, so a client that
+	// never reads would take many seconds to stall the gateway. A fixed small
+	// buffer makes the stall quick and the same on every machine.
+	gw.Config.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetWriteBuffer(16 << 10)
+		}
+		return ctx
+	}
+	gw.Start()
 	t.Cleanup(gw.Close)
 	return gw
 }
@@ -223,7 +233,9 @@ func TestSlowClientNegativeControl(t *testing.T) {
 }
 
 // TestMemoryPerStreamBounded is G4: 200 clients that never read cost less than
-// 256KB of heap each, and everything unwinds once they leave.
+// 256KB of heap each, and everything unwinds once they leave. It bounds what
+// the gateway buffers for a stalled client; the text of output it has already
+// sent is kept as well, and the small socket buffers keep that part small.
 func TestMemoryPerStreamBounded(t *testing.T) {
 	const clients = 200
 	fp := fakeprovider.New(fakeprovider.Options{TokensPerSec: 2000})

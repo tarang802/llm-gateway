@@ -320,6 +320,10 @@ All numbers below come from the committed results files, produced by
   money the tenant has) only heals on a rebuild. To heal it by hand, run
   `DEL budget:gen` in Redis; the next request rebuilds every counter from
   Postgres.
+- The gateway keeps the text of each streamed answer in memory until the stream
+  ends, to settle its cost and to continue it on another deployment. Memory per
+  stream therefore also grows with the answer's length, which `max_tokens`
+  limits. A client that stops reading adds only the bounded queue on top.
 - A stream that ends without a usage chunk is settled at its input estimate
   plus the byte length of the text received. That is a safe upper bound but
   usually exceeds the token-based reservation, so it is capped at the
