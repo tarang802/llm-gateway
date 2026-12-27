@@ -13,7 +13,15 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: go test -race ./...
+      - name: Test
+        shell: bash # pipefail
+        run: go test -race ./... 2>&1 | tee test.log
+      - name: Report failing tests
+        if: failure()
+        run: |
+          [ -f test.log ] || exit 0
+          msg=$(grep -E '^ *--- FAIL|_test\.go:[0-9]+:|^panic:|DATA RACE|^FAIL' test.log | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Failing tests::$msg"
 
   integration:
     runs-on: ubuntu-latest
@@ -72,4 +80,12 @@ jobs:
             -d '{"name":"redis","listen":"0.0.0.0:26379","upstream":"redis:6379","enabled":true}'
       - run: go vet -tags integration ./...
       # -p 1: integration packages share one Redis DB and flush it per test.
-      - run: go test -race -p 1 -tags integration ./...
+      - name: Test
+        shell: bash # pipefail
+        run: go test -race -p 1 -tags integration ./... 2>&1 | tee test.log
+      - name: Report failing tests
+        if: failure()
+        run: |
+          [ -f test.log ] || exit 0
+          msg=$(grep -E '^ *--- FAIL|_test\.go:[0-9]+:|^panic:|DATA RACE|^FAIL' test.log | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Failing tests::$msg"
