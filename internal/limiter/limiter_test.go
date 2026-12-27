@@ -76,23 +76,42 @@ func TestRefill(t *testing.T) {
 	}
 }
 
+// TestConcurrentAdmissions checks that racing calls admit exactly the burst.
+// The workers' connections are opened first, so that dialing does not eat
+// into the limiter's 200 ms on a busy machine.
 func TestConcurrentAdmissions(t *testing.T) {
-	l := limiter.New(testenv.Redis(t), limiter.FailClosed, 1)
+	const workers, calls = 16, 1000
+	rdb := testenv.Redis(t)
+	l := limiter.New(rdb, limiter.FailClosed, 1)
 	ctx := context.Background()
+	var conns []*redis.Conn
+	for i := 0; i < workers; i++ {
+		c := rdb.Conn()
+		if err := c.Ping(ctx).Err(); err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	for _, c := range conns {
+		c.Close() // back to the pool
+	}
+	var next atomic.Int64
 	var allowed atomic.Int64
 	var wg sync.WaitGroup
 	start := time.Now()
-	for i := 0; i < 1000; i++ {
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			d, err := l.Allow(ctx, "conc", 60, 50)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			if d.Allowed {
-				allowed.Add(1)
+			for next.Add(1) <= calls {
+				d, err := l.Allow(ctx, "conc", 60, 50)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if d.Allowed {
+					allowed.Add(1)
+				}
 			}
 		}()
 	}
