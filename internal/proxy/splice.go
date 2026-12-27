@@ -29,18 +29,23 @@ func Splice(sent, continuation string, bound int) string {
 // synthesized chunk, and then passes later chunks through unchanged.
 // Role-only and other empty chunks that precede the first content chunk are
 // dropped unless they carry usage.
+//
+// With left >= 0 at most that many content chunks' worth of text comes out.
+// Text past it is dropped, but the stream is still read to its end: that is
+// where the finish reason and the usage to settle on arrive.
 type spliceSource struct {
 	src   stream.Source
 	sent  string
 	bound int
+	left  int // content chunks still allowed; -1 means no limit
 
 	resolved bool
 	queue    []upstream.Chunk
 	err      error // returned once the queue is drained
 }
 
-func newSpliceSource(src stream.Source, sent string, bound int) *spliceSource {
-	return &spliceSource{src: src, sent: sent, bound: bound}
+func newSpliceSource(src stream.Source, sent string, bound, limit int) *spliceSource {
+	return &spliceSource{src: src, sent: sent, bound: bound, left: limit}
 }
 
 func (s *spliceSource) Next() (upstream.Chunk, error) {
@@ -55,7 +60,19 @@ func (s *spliceSource) Next() (upstream.Chunk, error) {
 	if s.err != nil {
 		return upstream.Chunk{}, s.err
 	}
-	return s.src.Next()
+	for {
+		c, err := s.src.Next()
+		if err != nil || c.Text == "" || s.left < 0 {
+			return c, err
+		}
+		if s.left > 0 {
+			s.left--
+			return c, nil
+		}
+		if c.Usage != nil {
+			return synthesize(c, ""), nil
+		}
+	}
 }
 
 func (s *spliceSource) Close() { s.src.Close() }
@@ -65,6 +82,7 @@ func (s *spliceSource) resolve() {
 	var (
 		first *upstream.Chunk
 		text  strings.Builder
+		ends  []int            // offset in text where each content chunk ends
 		tail  []upstream.Chunk // non-content chunks to forward after the splice
 	)
 	for text.Len() < s.bound {
@@ -87,13 +105,32 @@ func (s *spliceSource) resolve() {
 			first = &cc
 		}
 		text.WriteString(c.Text)
+		ends = append(ends, text.Len())
 	}
 	if first != nil {
-		if rem := Splice(s.sent, text.String(), s.bound); rem != "" {
+		rem := Splice(s.sent, text.String(), s.bound)
+		if rem = s.trim(rem, text.Len()-len(rem), ends); rem != "" {
 			s.queue = append(s.queue, synthesize(*first, rem))
 		}
 	}
 	s.queue = append(s.queue, tail...)
+}
+
+// trim cuts rem, the window's text from offset cut on, to the chunks still
+// allowed and counts them. ends holds the window's chunk ends.
+func (s *spliceSource) trim(rem string, cut int, ends []int) string {
+	if s.left < 0 {
+		return rem
+	}
+	for _, end := range ends {
+		if end <= cut {
+			continue // removed as overlap
+		}
+		if s.left--; s.left == 0 {
+			return rem[:end-cut]
+		}
+	}
+	return rem
 }
 
 // synthesize returns c with choices[0].delta.content replaced by text, keeping

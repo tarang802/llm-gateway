@@ -68,7 +68,7 @@ func TestSpliceSourceSynthesizesOneChunk(t *testing.T) {
 		content("c", "tok0005 "), usage,
 	}}
 	// bound 16: buffering stops once "tok0002 tok0003 " (16 chars) is in hand.
-	ss := newSpliceSource(src, "tok0001 tok0002 ", 16)
+	ss := newSpliceSource(src, "tok0001 tok0002 ", 16, -1)
 	var got []upstream.Chunk
 	for {
 		c, err := ss.Next()
@@ -117,7 +117,7 @@ func TestSpliceSourceSynthesizesOneChunk(t *testing.T) {
 func TestSpliceSourceShortStream(t *testing.T) {
 	// The stream ends before bound chars arrive: splice at the end.
 	src := &listSource{end: io.EOF, chunks: []upstream.Chunk{content("c", "tok0002 "), content("c", "tok0003 ")}}
-	ss := newSpliceSource(src, "tok0001 tok0002 ", 200)
+	ss := newSpliceSource(src, "tok0001 tok0002 ", 200, -1)
 	c, err := ss.Next()
 	if err != nil || c.Text != "tok0003 " {
 		t.Fatalf("first = %+v, %v", c, err)
@@ -130,7 +130,7 @@ func TestSpliceSourceShortStream(t *testing.T) {
 func TestSpliceSourceErrorDropsBuffer(t *testing.T) {
 	boom := io.ErrUnexpectedEOF
 	src := &listSource{end: boom, chunks: []upstream.Chunk{content("c", "tok0003 ")}}
-	ss := newSpliceSource(src, "tok0001 tok0002 ", 200)
+	ss := newSpliceSource(src, "tok0001 tok0002 ", 200, -1)
 	if _, err := ss.Next(); err != boom {
 		t.Fatalf("want %v, got %v", boom, err)
 	}

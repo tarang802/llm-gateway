@@ -180,23 +180,25 @@ func TestStrategyCSplices(t *testing.T) {
 	if out.OutputText != toks(1, 16) {
 		t.Fatalf("outcome text %q", out.OutputText)
 	}
-	// Continuation: original messages + the sent text, 16 - 5 tokens left.
+	// Continuation: original messages + the sent text, 16 - 5 tokens left plus
+	// 5 the fallback may spend repeating what was sent. This one repeats
+	// nothing, so the surplus is trimmed from the client's text.
 	contMsgs := append(req(16).Messages, upstream.Message{Role: "assistant", Content: toks(1, 5)})
-	want := budget.MaxCost(dep("b", b, 1), budget.EstimateInputTokens(contMsgs), 11)
+	want := budget.MaxCost(dep("b", b, 1), budget.EstimateInputTokens(contMsgs), 16)
 	if got := ext.got(); len(got) != 1 || got[0] != want {
 		t.Fatalf("extensions %v, want [%d]", got, want)
 	}
 	if len(out.PerDeployment) != 2 || out.PerDeployment[0].Deployment != "a" || out.PerDeployment[1].Deployment != "b" {
 		t.Fatalf("per deployment %+v", out.PerDeployment)
 	}
-	if u := out.PerDeployment[1].Usage; u.CompletionTokens != 11 {
-		t.Fatalf("continuation usage %+v, want 11 completion tokens", u)
+	if u := out.PerDeployment[1].Usage; u.CompletionTokens != 16 {
+		t.Fatalf("continuation usage %+v, want 16 completion tokens", u)
 	}
 	if out.PerDeployment[0].OutputText != toks(1, 5) || out.PerDeployment[0].EstInputTokens != budget.EstimateInputTokens(req(16).Messages) ||
 		out.PerDeployment[1].EstInputTokens != budget.EstimateInputTokens(contMsgs) {
 		t.Fatalf("per deployment %+v", out.PerDeployment)
 	}
-	if out.Usage.CompletionTokens != 11 {
+	if out.Usage.CompletionTokens != 16 {
 		t.Fatalf("summed usage %+v", out.Usage)
 	}
 }

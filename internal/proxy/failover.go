@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 
+	"github.com/tarang802/llm-gateway/internal/budget"
+	"github.com/tarang802/llm-gateway/internal/config"
 	"github.com/tarang802/llm-gateway/internal/stream"
 	"github.com/tarang802/llm-gateway/internal/upstream"
 )
@@ -87,15 +89,28 @@ func (p *Proxy) next(out *Outcome, r attemptResult, canExtend bool) action {
 }
 
 // continuationRequest is orig plus the text the client has as an assistant
-// prefix, asking only for the tokens not yet produced (at least one).
-func continuationRequest(orig upstream.ChatRequest, sent string, contentFlushed int) upstream.ChatRequest {
-	r := orig
+// prefix. It asks for the tokens not yet produced (at least one) plus an
+// allowance for tokens the fallback may spend repeating that text, which the
+// splice removes. limit is the number of content chunks the client may still
+// get, or -1 when orig sets no max_tokens; the splice trims the rest.
+//
+// The allowance is the number of sent tokens that fit in the splice window of
+// bound bytes, cut to what d's context has left after the original request.
+func continuationRequest(orig upstream.ChatRequest, sent string, contentFlushed, bound int, d config.Deployment) (r upstream.ChatRequest, limit int) {
+	r = orig
 	r.Messages = append(append([]upstream.Message(nil), orig.Messages...), upstream.Message{Role: "assistant", Content: sent})
-	if orig.MaxTokens != nil {
-		n := max(*orig.MaxTokens-contentFlushed, 1)
-		r.MaxTokens = &n
+	if orig.MaxTokens == nil {
+		return r, -1
 	}
-	return r
+	limit = max(*orig.MaxTokens-contentFlushed, 1)
+	allowance := contentFlushed
+	if len(sent) > bound {
+		allowance = (contentFlushed*bound + len(sent) - 1) / len(sent)
+	}
+	room := d.MaxContext - budget.EstimateInputTokens(orig.Messages) - contentFlushed - limit
+	n := limit + max(min(allowance, room), 0)
+	r.MaxTokens = &n
+	return r, limit
 }
 
 func maxTokensOf(r upstream.ChatRequest) int {

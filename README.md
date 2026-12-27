@@ -185,7 +185,12 @@ behaves like A.
 **C — continuation splice.** Call a fallback with the original messages plus
 the text already sent as an assistant prefix, and splice its stream on. Overlap
 is removed by finding the longest suffix of the sent text that is a prefix of
-the continuation, bounded to 200 bytes. The reservation is extended for the
+the continuation, bounded to 200 bytes. The continuation's `max_tokens` is
+what the client still has coming plus an allowance for that overlap (the sent
+tokens that fit in the 200 bytes, within the fallback's context), and the
+client's stream is trimmed to its original `max_tokens`. A fallback that
+repeats nothing can therefore generate up to the allowance in tokens that are
+billed but not shown. The reservation is extended for the
 continuation first; if that is refused, C behaves as A.
 
 **D — hold back N chunks.** Buffer the first N chunks (default 8) before
@@ -230,13 +235,19 @@ Past the 200-byte splice bound (`max_tokens` 64, drop after 30 tokens = 240 byte
 | 30 | C | repeats last 2 tokens | 100.0 | 0.0 | 0.0 | 0.0 | -5.4 | 422.0 | 400 |
 | 30 | C | restates from tok0001 | 100.0 | 100.0 | 100.0 | 0.0 | -6.1 | 422.0 | 400 |
 
+These tables predate the overlap allowance in strategy C. With it, the C rows
+that repeat or restate within the splice bound return complete answers, and C
+costs more: up to 25 extra output tokens here.
+`TestStrategyCCompleteDespiteOverlap` covers the behaviour; `bash
+experiments/run.sh strategies` measures it again.
+
 What this shows:
 
 - **A and B** end every faulted stream with an error frame (0% success, nothing garbled). B never differed from A: the client writer kept up with the reader, so nothing was ever "received but not yet flushed".
 - **D** hides a failure inside its hold-back window (k = 2, 6: 100% success) at the price of about 35 ms extra TTFT on *every* request and about 95–115 ms when it restarts. A failure after the window (k = 12) is an error frame, as with A.
 - **C** completes every stream with a clean fallback, at no TTFT cost, but costs the most: the fallback is charged the original prompt plus the whole sent prefix as input, and the dropped attempt is charged at the byte length of its text (no usage chunk arrived).
-- **C with a fallback that overlaps** (re-emits the last 2 tokens) is never garbled: the splice removes the overlap. But the answer comes back **2 tokens short** (0% complete): the continuation's `max_tokens` is the original minus what was flushed, and the repeated tokens count against it.
-- **C with a fallback that restates from the start** is clean while the sent text fits the 200-byte splice bound (the whole restatement is recognised as overlap and cut) but short by the length of the prefix. **Past the bound it duplicates on every request** (100% garbled and duplicated): the splice cannot see the overlap and the client receives the answer twice. Strategy C is only as good as the fallback's willingness to continue rather than restate.
+- **C with a fallback that overlaps** (re-emits the last 2 tokens) is never garbled: the splice removes the overlap. In this run the answer came back 2 tokens short, because the repeated tokens counted against the continuation's `max_tokens`; the allowance fixes that.
+- **C with a fallback that restates from the start** is clean while the sent text fits the 200-byte splice bound (the whole restatement is recognised as overlap and cut); it was short by the length of the prefix, which the allowance also fixes. **Past the bound it duplicates on every request** (100% garbled and duplicated): the splice cannot see the overlap and the client receives the answer twice. Strategy C is only as good as the fallback's willingness to continue rather than restate.
 
 ## Experiment results
 

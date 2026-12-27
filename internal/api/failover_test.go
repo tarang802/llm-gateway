@@ -37,11 +37,11 @@ import (
 //	est_input(orig)         = 2 + 8                 = 10
 //	reserve                 = 10 + 16               = 26
 //	continuation messages   = "hi" + 40-char prefix → est_input = 10 + 40 + 8 = 58
-//	continuation max_tokens = 16 − 5                = 11
-//	extend                  = 58 + 11               = 69  → reserved 95
+//	continuation max_tokens = 16 − 5 + 5 (overlap)  = 16
+//	extend                  = 58 + 16               = 74  → reserved 100
 //	a (dropped, no usage)   = est 10 + 40 output bytes = 50
-//	b (fake usage)          = prompt ceil(42/4) = 11, completion 11 = 22
-//	settled                 = 50 + 22               = 72
+//	b (fake usage)          = prompt ceil(42/4) = 11, completion 16 = 27
+//	settled                 = 50 + 27               = 77
 func TestStrategyCExtendsAndSettlesBoth(t *testing.T) {
 	store := testenv.Postgres(t)
 	rdb := testenv.Redis(t)
@@ -125,8 +125,8 @@ func TestStrategyCExtendsAndSettlesBoth(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if status != "settled" || reserved != 95 || settled != 72 {
-		t.Fatalf("ledger: status %s reserved %d settled %d, want settled 95/72", status, reserved, settled)
+	if status != "settled" || reserved != 100 || settled != 77 {
+		t.Fatalf("ledger: status %s reserved %d settled %d, want settled 100/77", status, reserved, settled)
 	}
 	if provider != "a,b" {
 		t.Fatalf("provider %q, want a,b", provider)

@@ -174,6 +174,7 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 		continuing bool   // cur continues text the client already has
 		fkind      string // "restart" or "continuation": the next attempt is a failover
 		content    int    // content chunks flushed so far
+		limit      = -1   // content chunks a continuation may still flush
 	)
 	for retryIdx := 0; ; retryIdx++ {
 		d, report, err := p.deps.Router.Pick(req.Model, tried)
@@ -184,6 +185,9 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 			out.Err = err
 			out.ErrKind = upstream.KindNone
 			return out
+		}
+		if continuing {
+			cur, limit = continuationRequest(req, out.OutputText, content, p.opts.SpliceBound, d)
 		}
 		// The original reservation covers one attempt at the dearest
 		// deployment; any attempt after one that consumed tokens needs more.
@@ -197,7 +201,7 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 		if fkind != "" {
 			out.FailoverUsed = true
 		}
-		res := p.attempt(ctx, cur, sink, d, report, &out, continuing, fkind)
+		res := p.attempt(ctx, cur, sink, d, report, &out, continuing, limit, fkind)
 		content += res.content
 
 		switch p.next(&out, res, so.extend != nil) {
@@ -207,7 +211,7 @@ func (p *Proxy) Serve(ctx context.Context, req upstream.ChatRequest, sink stream
 		case actRestart:
 			cur, continuing, fkind = req, false, "restart"
 		case actContinue:
-			cur, continuing, fkind = continuationRequest(req, out.OutputText, content), true, "continuation"
+			continuing, fkind = true, "continuation" // cur is built once the deployment is known
 		}
 		if p.deps.Retry == nil || out.Attempts >= maxAttempts {
 			return out
@@ -238,9 +242,10 @@ type attemptResult struct {
 }
 
 // attempt makes one upstream attempt on d and records its result in out.
-// continuing splices the stream onto out.OutputText. fkind names a failover
+// continuing splices the stream onto out.OutputText and stops its content
+// after limit chunks (-1: no limit). fkind names a failover
 // attempt ("restart" or "continuation"); it is empty for a first try or retry.
-func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stream.Sink, d config.Deployment, report func(breaker.Outcome, time.Duration), out *Outcome, continuing bool, fkind string) attemptResult {
+func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stream.Sink, d config.Deployment, report func(breaker.Outcome, time.Duration), out *Outcome, continuing bool, limit int, fkind string) attemptResult {
 	// Every admitted attempt must report exactly once on every path, or a
 	// half-open breaker wedges. Default to Ignore until an outcome is decided.
 	outcome, retryAfter := breaker.Ignore, time.Duration(0)
@@ -292,7 +297,7 @@ func (p *Proxy) attempt(ctx context.Context, req upstream.ChatRequest, sink stre
 	rs := newRecvSource(st)
 	var src stream.Source = rs
 	if continuing {
-		src = newSpliceSource(rs, out.OutputText, p.opts.SpliceBound)
+		src = newSpliceSource(rs, out.OutputText, p.opts.SpliceBound, limit)
 	}
 	// B and C drop chunks still queued when the upstream fails before the
 	// first flush, so a restart starts from a clean client stream. D's window

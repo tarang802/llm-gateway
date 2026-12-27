@@ -281,7 +281,9 @@ flushed to the client.
 - **C — continuation splice.** On failure after a flush, call a fallback deployment with
   the original messages plus the partial output as an assistant prefix, then splice its
   stream onto the client stream. Overlap is removed by finding the longest suffix of the
-  sent text that is a prefix of the continuation (bounded to 200 characters). Before
+  sent text that is a prefix of the continuation (bounded to 200 characters). The
+  continuation's `max_tokens` is the client's remainder plus an allowance for that
+  overlap, within the fallback's context; output past the client's own limit is dropped. Before
   calling the fallback, an extra reservation for the continuation's max cost is made; if
   it is refused, behave as A.
 - **D — hold back N tokens.** Buffer the first N chunks (default 8) before flushing
