@@ -308,11 +308,13 @@ All numbers below come from the committed results files, produced by
   `REDIS_URL` as well as `DATABASE_URL`; running gateways apply it on the
   tenant's next request) and replaces an API key (`rotate-key -id acme`; the
   old key keeps working for up to 30 seconds while gateways still cache it).
-- No Redis-down cooldown: in `fail_open` / `local_fraction` every request
-  still tries Redis first while it is down. That try is bounded at 200 ms,
-  even on a Redis that accepts connections but never answers (the client
-  enforces context deadlines on the socket); a reservation gives its Redis
-  script 500 ms before it fails closed with 503.
+- A limiter call waits at most 200 ms for Redis, even on one that accepts
+  connections but never answers. In `fail_open` / `local_fraction`, three
+  failures in a row make the limiter skip Redis and try it only once a second,
+  so an outage does not slow every request and recovery is noticed within
+  about a second. `fail_closed` tries Redis every time. Budget reservations
+  are separate: they need Redis in every mode, give its script 500 ms and then
+  fail closed with 503.
 - Drift between Redis budget counters and the ledger after a Redis blip (a
   refund that failed after the ledger settled leaves Redis low, which refuses
   money the tenant has) only heals on a rebuild. To heal it by hand, run

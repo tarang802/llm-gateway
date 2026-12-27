@@ -278,7 +278,15 @@ func TestRedisDownModes(t *testing.T) {
 	if d, err := closed.Allow(ctx, "recovered", 60, 2); err != nil || d.Allowed {
 		t.Fatalf("third call: %+v %v, want denied by real limiting", d, err)
 	}
-	if d, err := local.Allow(ctx, "recovered2", 60, 2); err != nil || d.Degraded {
+	// local_fraction notices once its cooldown runs out (1s).
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if d, err = local.Allow(ctx, "recovered2", 60, 2); err == nil && !d.Degraded {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil || d.Degraded {
 		t.Fatalf("local_fraction after recovery: %+v %v, want non-degraded", d, err)
 	}
 }

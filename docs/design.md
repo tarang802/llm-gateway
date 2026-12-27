@@ -185,6 +185,10 @@ Redis-down behaviour is an explicit mode:
 
 Instance count comes from configuration (`GATEWAY_INSTANCES`); there is no discovery.
 
+**Cooldown.** After 3 consecutive Redis failures, `fail_open` and `local_fraction` skip
+Redis for 1s, then let one request try it again. `fail_closed` always tries, since a
+cooldown would stretch a blip into a second of rejections.
+
 **Recovery.** Decisions made without Redis do not drain the Redis bucket, so it keeps
 refilling during an outage. In the first second after Redis returns it can admit up to
 one extra `burst` on top of the slack above, in every mode. For `fail_closed` that only
